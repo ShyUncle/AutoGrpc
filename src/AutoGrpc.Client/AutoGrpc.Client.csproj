@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>AutoGrpc</RootNamespace>
+    <Description>AutoGrpc strong-typed gRPC client registration - AddAutoGrpcClient&lt;T&gt;(), with gRPC-Web support.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Grpc.Net.ClientFactory" Version="2.85.0" />
+    <!-- 让 .NET 客户端也能通过 HTTP/1.1（gRPC-Web）访问服务端，方便走 Nginx/CDN 等场景 -->
+    <PackageReference Include="Grpc.Net.Client.Web" Version="2.85.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AutoGrpc.Abstractions\AutoGrpc.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

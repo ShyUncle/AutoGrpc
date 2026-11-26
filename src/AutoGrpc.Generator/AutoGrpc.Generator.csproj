@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>AutoGrpc.Generator</RootNamespace>
+    <AssemblyName>AutoGrpc.Generator</AssemblyName>
+    <Description>AutoGrpc compile-time code generator - runs during build, no manual steps needed.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+    <!-- 引用特性程序集，生成器进程加载后语义分析才能解析 [GrpcService] 等特性 -->
+    <ProjectReference Include="..\AutoGrpc.Abstractions\AutoGrpc.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

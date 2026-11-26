@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AutoGrpcMode>None</AutoGrpcMode>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AutoGrpc.Sample.Contracts\AutoGrpc.Sample.Contracts.csproj" />
+    <ProjectReference Include="../../src/AutoGrpc.Client/AutoGrpc.Client.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <RootNamespace>AutoGrpc</RootNamespace>
+    <Description>AutoGrpc Core Abstractions - Mark your services with [GrpcService] and let the generator do the rest.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- DtoMapper 需要在运行时读写 protobuf 消息，因此抽象层直接依赖 Google.Protobuf -->
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Core.Api" Version="2.85.0" />
+    <PackageReference Include="System.Threading.Tasks.Extensions" Version="4.5.4" />
+  </ItemGroup>
+</Project>

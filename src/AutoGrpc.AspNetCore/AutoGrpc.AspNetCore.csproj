@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>AutoGrpc</RootNamespace>
+    <Description>AutoGrpc ASP.NET Core server-side integration - AddAutoGrpc(), MapAutoGrpcServices() and gRPC-Web support.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
+    <PackageReference Include="Grpc.AspNetCore.Server.Reflection" Version="2.85.0" />
+    <!-- 浏览器 gRPC-Web 支持：让前端 JS/Blazor 能直接通过 HTTP/1.1 调用 gRPC 服务 -->
+    <PackageReference Include="Grpc.AspNetCore.Web" Version="2.85.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AutoGrpc.Abstractions\AutoGrpc.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

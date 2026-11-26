@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AutoGrpcMode>None</AutoGrpcMode>
+    <OutputType>Exe</OutputType>
+    <!-- 不需要作为 Web 服务监听，只是为了拿到 Microsoft.NET.Sdk.Web 的 Microsoft.AspNetCore.App 框架引用 -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AutoGrpc.Sample.Contracts\AutoGrpc.Sample.Contracts.csproj" />
+    <ProjectReference Include="../../src/AutoGrpc.Client/AutoGrpc.Client.csproj" />
+  </ItemGroup>
+</Project>
