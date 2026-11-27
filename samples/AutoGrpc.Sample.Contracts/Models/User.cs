@@ -35,4 +35,6 @@ public class User
 
     [GrpcField(7)]
     public Dictionary<string, string> Metadata { get; set; } = new();
+    [GrpcField(8)]
+    public decimal? Price { get; set; }
 }

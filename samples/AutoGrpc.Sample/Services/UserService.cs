@@ -17,6 +17,7 @@ public class UserService : IUserService
             Name = "张三",
             Email = "zhangsan@example.com",
             Status = UserStatus.Active,
+            Price=333,
             LastLoginTime = new DateTime(2026, 11, 20, 9, 30, 0, DateTimeKind.Utc),
             Age = 28,
             Metadata = new Dictionary<string, string> { ["dept"] = "研发", ["level"] = "P6" },

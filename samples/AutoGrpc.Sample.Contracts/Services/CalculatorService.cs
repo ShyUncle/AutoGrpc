@@ -13,7 +13,7 @@ public class CalculatorService
     public Task<int> Add(int a, int b, CancellationToken cancellationToken = default)
         => Task.FromResult(a + b);
 
-    /// <summary>返回 decimal 时自动用字符串承载（proto 没有 decimal 类型），避免浮点精度丢失。</summary>
-    public Task<decimal> Divide(decimal a, decimal b, CancellationToken cancellationToken = default)
-        => Task.FromResult(b == 0 ? 0m : a / b);
+    /// <summary>三参数混合类型：多参数自动包装。</summary>
+    public Task<double> Multiply(double a, double b, double scale, CancellationToken cancellationToken = default)
+        => Task.FromResult(a * b * scale);
 }

@@ -28,7 +28,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
-    <!-- 根命名空间 = DTO 所在命名空间；proto 消息会自动落到 根命名空间.Generated -->
+    <!-- 根命名空间 = DTO 所在命名空间；proto 消息会自动落到 根命名空间.AutoGrpcGenerated -->
     <RootNamespace>AutoGrpc.Sample</RootNamespace>
     <!-- Both：同时生成 proto、服务端绑定、强类型客户端 -->
     <AutoGrpcMode>Both</AutoGrpcMode>
@@ -111,7 +111,6 @@ builder.Services.AddAutoGrpc(
     options =>
     {
         options.EnableReflection = true;      // 打开 gRPC 反射，grpcurl / Postman 可直接调试
-        options.AddFilter<LoggingFilter>();   // 全局过滤器，按注册顺序包裹每次调用
     },
     typeof(UserService).Assembly,             // 业务实现所在程序集
     typeof(IUserService).Assembly);           // 契约所在程序集
@@ -123,69 +122,22 @@ app.MapAutoGrpcServices(
 app.Run();
 ```
 
-`AddAutoGrpc` 一次完成四件事：注册 `[GrpcService]` 业务实现类、注册自动生成的 `{Service}GrpcImpl` 绑定类、注册反射服务（若开启）、装配全局过滤器。不传程序集时扫描当前已加载的全部程序集，因此契约层和服务端分层部署也能发现。
+`AddAutoGrpc` 一次完成三件事：注册 `[GrpcService]` 业务实现类、注册自动生成的 `{Service}GrpcImpl` 绑定类、注册反射服务（若开启）。不传程序集时扫描当前已加载的全部程序集，因此契约层和服务端分层部署也能发现。
+
+> 日志、鉴权、追踪等横切逻辑请用原生 gRPC 的 Interceptor（`options.Interceptors.Add<T>()`），它在 gRPC 管道层生效，不侵入业务调用路径。
 
 ### 4. 客户端
 
 ```csharp
-builder.Services.AddAutoGrpcClient<UserServiceClient>(new Uri("http://localhost:5000"));
+// 原生 gRPC 走 HTTP/2 端口（示例里是 5001）
+builder.Services.AddAutoGrpcClient<UserServiceClient>(new Uri("http://localhost:5001"));
 
 var client = host.Services.GetRequiredService<UserServiceClient>();
 var user = await client.GetUser(1);                       // 和调用本地方法一样
 await foreach (var item in client.ListUsers()) { ... }
 ```
 
-`AddAutoGrpcClient<T>` 从强类型客户端的单参数构造函数自动推断出底层原生 gRPC 客户端并一并注册；需要自己配置底层行为时用重载 `AddAutoGrpcClient<T>(options => options.Address = ...)`。
-
-### 5. 开启 gRPC-Web（让浏览器/Blazor/走 HTTP/1.1 网关也能调用）
-
-服务端**默认已开启** gRPC-Web（`EnableGrpcWeb = true`），只需在中间件位置加一行 `app.UseAutoGrpcWeb()`：
-
-```csharp
-var app = builder.Build();
-
-// 浏览器访问必须处理 CORS；开发期直接用 "*"，生产请传真实来源：
-//   options.UseGrpcWeb(true, "https://app.example.com");
-builder.Services.AddAutoGrpc(options =>
-{
-    options.EnableReflection = true;
-    options.AddFilter<LoggingFilter>();
-    // 默认已开 gRPC-Web，要显式指定来源就放开下面这行：
-    // options.UseGrpcWeb(true, "*");
-}, typeof(UserService).Assembly, typeof(IUserService).Assembly);
-
-app.UseAutoGrpcWeb();                              // 自动插入 CORS + UseGrpcWeb 中间件
-app.MapAutoGrpcServices(...);
-```
-
-同时 Kestrel 端点要允许 HTTP/1.1 与 HTTP/2 共存（默认就是 `Http1AndHttp2`，明文 h2c 只对 .NET 客户端生效；配 HTTPS 时自动通过 ALPN 协商）：
-
-```csharp
-builder.WebHost.ConfigureKestrel(kestrel =>
-{
-    kestrel.ListenLocalhost(5000, e => e.Protocols = HttpProtocols.Http1AndHttp2);
-});
-```
-
-**浏览器端（JS/TS）**：用生成的 `.proto` 走 `protoc + protoc-gen-grpc-web` 编译出 JS 客户端即可，无需任何服务端代码变更：
-
-```bash
-npm install grpc-web google-protobuf
-protoc -I=Protos autogrpc.proto \
-    --js_out=import_style=commonjs:./generated \
-    --grpc-web_out=import_style=commonjs,mode=grpcwebtext:./generated
-```
-
-**`.NET` 客户端走 gRPC-Web**（比如经过 Nginx/CDN 只支持 HTTP/1.1）：
-
-```csharp
-// 第三个参数传 GrpcWeb（二进制）或 GrpcWebText（base64，兼容 Envoy）
-builder.Services.AddAutoGrpcClient<UserServiceClient>(
-    new Uri("http://localhost:5000"),
-    AutoGrpcWebMode.GrpcWeb);
-```
-
-gRPC-Web 协议本身**不支持客户端流和双向流**（受浏览器限制）；需要这两种流式时请走原生 HTTP/2 gRPC。示例工程见 `samples/AutoGrpc.GrpcWebClientSample/`，浏览器演示页在 `samples/AutoGrpc.Sample/wwwroot/index.html`（启动服务后访问 http://localhost:5000/）。
+`AddAutoGrpcClient<T>` 从生成器写在客户端类上的元数据读取底层原生 gRPC 客户端类型并一并注册；需要自己配置底层行为时用重载 `AddAutoGrpcClient<T>(options => options.Address = ...)`。
 
 ---
 
@@ -193,18 +145,30 @@ gRPC-Web 协议本身**不支持客户端流和双向流**（受浏览器限制�
 
 | C# 写法 | 生成的 proto |
 |---|---|
-| `Task<T> M(TDto a, CancellationToken ct)` | 一元 rpc |
-| `Task<T> M(int a, string b, ...)` | 一元 rpc + 自动生成 `MRequest` 包装消息 |
+| `Task<T> M(TDto a, CancellationToken ct)` | 一元 rpc，`TDto` 直接作请求消息 |
+| `Task<T> M(int a, string b, ...)` | 一元 rpc + 自动生成 `MRequest` 包装消息（单个标量参数如 `M(int id)` 同样包装） |
 | `Task<T> M(CancellationToken ct)` | 一元 rpc，请求用 `google.protobuf.Empty` |
 | `IAsyncEnumerable<TDto> M(...)` | 服务端流 `returns (stream T)` |
-| `Task<int> M(IAsyncEnumerable<TDto> items, ...)` | 客户端流 `rpc M (stream T)` |
+| `Task<int> M(IAsyncEnumerable<TDto> items, ...)` | 客户端流 `rpc M (stream T)` + `MResponse` 包装（返回值非 message 时） |
 | `IAsyncEnumerable<TDto> M(IAsyncEnumerable<TDto> items, ...)` | 双向流 |
 | `Task M(...)`（无返回值） | 响应用 `google.protobuf.Empty` |
 | `[GrpcIgnore]` 标记的方法 | 不生成 rpc |
 | `[GrpcError((int)StatusCode.NotFound)]` 标记的异常 | 抛出后自动转成对应 gRPC 状态码 |
-| `[GrpcFilter(typeof(X))]` / `options.AddFilter<X>()` | 方法级 / 服务级 / 全局过滤器 |
 
-类型映射：`int/long/bool/double/float/string/byte[]` 直映；`enum` → proto enum；`T?`（值类型）与 `decimal`/`Guid`/`DateTime?` → 对应 wrappers 或字符串承载；`List<T>`/`T[]` → `repeated`；`Dictionary<TK,TV>` → `map`；`DateTime?` → RFC3339 字符串。
+类型映射：`int/long/uint/ulong/float/double/bool/string` → proto 同名标量；`byte[]` → `bytes`；`enum` → proto enum；`DateTime`/`DateTimeOffset` → `google.protobuf.Timestamp`（默认，可用 `AutoGrpcDateTimeAsTimestamp=false` 关掉）；`TimeSpan` → `google.protobuf.Duration`；`T?`（`int?`/`bool?`/`string?` 等）→ `google.protobuf.*Value` 包装，C# 侧仍是 `T?`；`List<T>`/`T[]` → `repeated`；`Dictionary<TK,TV>` → `map`；其余自定义类型 → 自动递归成嵌套 `message`。
+
+**`decimal` 与 `Guid` 用 proto `string` 承载**（proto3 没有这两个标量）。承载格式属于契约的一部分，跨语言调用方必须按同样规则解析：
+
+| CLR 类型 | proto 类型 | 承载格式 |
+|---|---|---|
+| `decimal` | `string` | 不变文化（`InvariantCulture`），小数点固定为 `.`，如 `1234.56` |
+| `Guid` | `string` | `"D"` 格式，小写带连字符，如 `6f9619ff-8b86-d011-b42d-00cf4fc964ff` |
+| `decimal?` / `Guid?` | `google.protobuf.StringValue` | 同上；空串表示 `null` |
+
+> 这两个类型必须显式映射：遗漏时生成器会退化成 message，产出 `Decimal amount = 1;` 这类非法 proto，protoc 直接报 `"Decimal" is not defined`。
+> `decimal` 的序列化与解析一律走不变文化，避免在 de-DE 这类区域写出 `1234,56` 让对端解析失败。
+
+---
 
 ---
 
@@ -223,10 +187,10 @@ gRPC-Web 协议本身**不支持客户端流和双向流**（受浏览器限制�
 
 ```proto
 service UserService {
-  rpc GetUser (google.protobuf.Int32Value) returns (User);
+  rpc GetUser (GetUserRequest) returns (User);
   rpc CreateUser (CreateUserRequest) returns (User);
   rpc ListUsers (google.protobuf.Empty) returns (stream User);
-  rpc BatchCreateUsers (stream User) returns (google.protobuf.Int32Value);
+  rpc BatchCreateUsers (stream User) returns (BatchCreateUsersResponse);
   rpc EchoUsers (stream User) returns (stream User);
   rpc Ping (google.protobuf.Empty) returns (google.protobuf.Empty);
 }
@@ -238,7 +202,8 @@ service UserService {
 
 - **钩子要挂对目标**：Grpc.Tools 2.85 的编译入口是 `Protobuf_Compile`（`BeforeTargets="BeforeCompile"`），并不存在 `Protobuf_Generate` 目标。挂错目标的现象是「日志说加了 proto，但 protoc 从没跑过，生成的消息类型找不到」。本管线统一挂在 `PrepareForBuild` 与 `CoreCompile` 上，保证 proto 项在 Grpc.Tools 判定「有没有 proto」之前就位。
 - **生成目录必须在 Target 里算**：`$(IntermediateOutputPath)` 由 SDK 的 targets 在求值后期赋值，在 `<PropertyGroup>` 里直接引用会拿到空串，生成物会落到项目根目录并被默认的 `Compile` 通配重复包含。
-- **生成的绑定只用 Grpc.Core.Api 的 API**：`IAsyncStreamReader<T>.ReadAllAsync` 是 `Grpc.Net.Common` 的扩展方法，契约层不该为它引入 Grpc.Net.*，因此流式读取用 `MoveNext` 手工驱动。
+- **生成的绑定只用 Grpc.Core.Api 的 API**：`IAsyncStreamReader<T>.ReadAllAsync` 并不在 `Grpc.Core.Api` 里（该包只提供 `AsyncStreamReaderExtensions.MoveNext`），契约层不该为它引入 Grpc.Net.* / Grpc.Core 原生包，因此生成代码自带一个 `ReadStream<T>`（内部用 `MoveNext` 驱动）来读流。
+- **`CallInvoker` 通过反射读取**：`Grpc.Core.ClientBase.CallInvoker` 是 `protected`，生成客户端的 `CallInvoker` 属性由 `AutoGrpc.GrpcClientInspector` 反射读取（结果缓存一次），用于挂拦截器等高级场景。
 
 ---
 
@@ -254,17 +219,65 @@ service UserService {
 | 客户端流 | `BatchCreateUsers -> 共接收 3 条` |
 | 双向流 | `EchoUsers -> echo:批量1` / `echo:批量2` |
 | 第二个服务 + `BoolValue` 包装返回 | `HealthCheck -> True` |
-| 契约直接标在类上（无接口） | `Add -> 5` / `Divide -> 3.5` |
+| 契约直接标在类上（无接口） | `Add -> 5` / `Multiply -> 24` |
 | 业务异常 → 状态码 | `GetUser(999) -> NotFound: 用户 999 不存在` |
-| 全局过滤器 | 服务端日志逐条打印 `--> UserService.GetUser 参数 2 个` / `<-- 成功，耗时 0ms` |
-| gRPC-Web（HTTP/1.1 + application/grpc-web） | .NET `GrpcWebHandler` 全量用例通过；静态页 `index.html` 200；服务端日志显示所有请求以 `HTTP/1.1 ... application/grpc-web` 进入 |
 
 ---
 
 ## 已知限制
 
 - **流式参数不能与普通参数混用**：`M(IAsyncEnumerable<T> items, string extra)` 会给出警告并跳过该方法（`CancellationToken`、`ServerCallContext` 不算普通参数）。
-- **`DateTime` 映射成 RFC3339 字符串**：proto3 没有日期类型，这是通行做法；`DateTime?` 为 null 时序列化成空串，回读会还原成 null。
-- **服务端绑定内部用一次 `MethodInfo.Invoke`**：为了让方法级/服务级/全局过滤器共用同一条管线，转发时统一走反射调用，方法签名本身是强类型的、无运行时 Emit。若要严格满足 NativeAOT/裁剪，可在此基础上把它改成直接调用。
-- **首次构建较慢**：生成器以独立进程 `dotnet build -c Release` 编译自身（增量后跳过），首次会多花几十秒。
+- **`DateTime` 映射成 RFC3339 字符串**：仅在 `AutoGrpcDateTimeAsTimestamp=false` 时如此；默认映射为 `google.protobuf.Timestamp`（`DateTime?` 为 null 时不写入该字段）。
+- **映射层的反射只在首轮发生**：`DtoMapper` 用表达式树预编译属性读写器并按 `(DTO 类型, 消息类型)` 缓存，实例化也走缓存工厂（不再 `Activator.CreateInstance`）；热路径只剩委托调用与类型转换。
+- **DTO 必须有无参构造函数**：映射层通过缓存的构造委托实例化 DTO；缺失时抛出明确异常（`... 没有公共无参构造函数，无法作为 DTO 使用`），而不是返回 null。
+- **首次构建较慢**：源码仓库形态下生成器以独立进程 `dotnet build -c Release` 编译自身（增量后跳过）；引用 NuGet 包时生成器已随包携带，无此开销。
 - **改契约后引用方未更新时，执行一次「重新生成」(Rebuild)**：偶发增量复制滞后，Rebuild 可确保各项目输出一致。
+
+## 生成器的语义分析输入
+
+生成器不是"读源码文本"，而是构造一个与真实编译一致的 Roslyn 编译。它需要两份由 MSBuild 落盘的输入（在 `obj/.../AutoGrpc/` 下）：
+
+| 文件 | 来源 | 作用 |
+|---|---|---|
+| `refs.txt` | `@(RuntimeCopyLocalItems)` + `@(ReferencePath)` | 程序集引用。含 `ProjectReference`，因此 DTO 可以用另一个工程的业务类型 |
+| `usings.txt` | `@(Using)` | 真实 global usings（含 `ImplicitUsings` 展开项），因此不写 `using System;` 也能解析 `DateTime` |
+
+两处细节值得留意，它们都曾导致真实故障：
+
+1. **引用要用实现程序集，不能用 `ref/` 里的引用程序集。** 引用程序集只有元数据没有 IL，Roslyn 用它求不出枚举成员的常量值，`IFieldSymbol.HasConstantValue` 为 `false`，生成的 proto 里枚举会退化成只剩 `XXX_UNSPECIFIED = 0;`。生成器会按程序集简单名把 `ref/` 版本替换为运行时目录里的实现程序集。
+2. **global usings 不能硬编码。** 早期实现写死了一份命名空间清单，项目一旦调整 `ImplicitUsings` 就会让类型解析失败并静默降级——典型的后果是 `DateTime?` 变成 `string`（而非 `google.protobuf.Timestamp`）。
+
+---
+
+## 客户端接口与 DI
+
+生成器除强类型客户端类之外，还会产出 `IXxxClient` 接口，并在实现类上打 `[AutoGrpcClient(typeof(IXxxClient), typeof(原生客户端))]` 元数据：
+
+```csharp
+var client = host.Services.GetRequiredService<IUserServiceClient>();   // 依赖接口
+```
+
+`AddAutoGrpcClient<T>()` 优先读取该元数据来拿原生客户端类型，**不再猜测「唯一的单参数构造函数」**，构造函数签名调整不会破坏注册；同时会把接口注册到同一实现，调用方可以只依赖接口。
+只有缺少元数据的旧生成物才回落到构造函数推断。
+
+---
+
+## 测试
+
+```bash
+dotnet test AutoGrpc.sln -c Release
+```
+
+`tests/AutoGrpc.Tests` 覆盖映射层与生成契约的回归点，其中这几类曾经真实出错：
+
+| 用例 | 防的是什么 |
+|---|---|
+| `DecimalAndGuid_RoundTrip` | `decimal`/`Guid` 被当成 message，生成非法 proto |
+| `Decimal_UsesInvariantCulture_*` | 按当前区域序列化，产出 `1234,56` 让对端解析失败 |
+| `EnumReferencedOnlyByDtoProperty_IsStillEmitted` | DTO 字段引用的枚举没进产物，protoc 报类型未定义 |
+| `ClientInterface_IsGenerated_*` / `ClientHasMetadataAttribute_*` | 客户端缺接口、DI 只能靠构造函数推断 |
+| `DtoReferencingTypeFromAnotherProject_GeneratesNestedMessage` | 跨工程引用的 DTO 类型解析失败，proto 缺 message 定义 |
+| `DecimalInsideCrossProjectType_IsStillString` | 引用程序集里算不出 `SpecialType`，`System.Decimal` 被展开成消息 |
+| `DateTimeResolvedViaImplicitUsings_MapsToTimestamp` | 硬编码 global usings 导致 `DateTime?` 静默退化成 string |
+| `EnumReferencedOnlyByDtoProperty_IsStillEmitted` 的同类问题 | 用 `ref/` 引用程序集求值常量，枚举成员全部丢失 |
+| `NullableFields_NullRoundTrip_StaysNull` | 可空字段空值往返丢失 |

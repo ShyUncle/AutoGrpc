@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- 根命名空间 = DTO 所在命名空间；proto 消息落到 AutoGrpc.Tests.Contracts.AutoGrpcGenerated -->
+    <RootNamespace>AutoGrpc.Tests.Contracts</RootNamespace>
+    <AutoGrpcMode>Both</AutoGrpcMode>
+    <!-- 契约层仅需可被测试引用，不作为测试项目 -->
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Core.Api" Version="2.85.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/AutoGrpc.Abstractions/AutoGrpc.Abstractions.csproj" />
+    <!-- 跨工程引用：DTO 会用到 Shared 里的业务类型，用来回归类型解析 -->
+    <ProjectReference Include="../AutoGrpc.Tests.Shared/AutoGrpc.Tests.Shared.csproj" />
+  </ItemGroup>
+
+  <Import Project="../../build/AutoGrpc.targets" />
+</Project>

@@ -5,6 +5,23 @@
     <Nullable>disable</Nullable>
     <RootNamespace>AutoGrpc</RootNamespace>
     <Description>AutoGrpc Core Abstractions - Mark your services with [GrpcService] and let the generator do the rest.</Description>
+
+    <!-- ==================== NuGet 打包 ====================
+         本包同时承担「运行时库 + 构建管线」两个角色：
+           lib/netstandard2.0/     → AutoGrpc.Abstractions（特性、DtoMapper、过滤器管线）
+           build/AutoGrpc.targets  → 消费方自动导入的 MSBuild 管线
+           tools/generator/*       → 预编译的代码生成器（消费方无需源码、无需额外编译）
+         打包时把生成器 Release 产物收进 tools/generator，targets 会优先从包内定位它。
+    -->
+    <PackageId>AutoGrpc</PackageId>
+    <Version>2.0.0</Version>
+    <Authors>AutoGrpc</Authors>
+    <PackageTags>grpc;protobuf;codegen;automation;rpc</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <!-- netstandard2.0 下 NuGet 走「按 TFM 定制内容」分支，必须显式登记自定义打包目标，
+         否则 TfmSpecificPackageFile 里的文件不会被收进包。 -->
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAutoGrpcGenerator</TargetsForTfmSpecificContentInPackage>
+    <NoWarn>$(NoWarn);NU5100;NU5128</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -12,5 +29,32 @@
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
     <PackageReference Include="Grpc.Core.Api" Version="2.85.0" />
     <PackageReference Include="System.Threading.Tasks.Extensions" Version="4.5.4" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="All" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- 消费方自动导入构建管线；PackagePath 决定它落在包的 build/ 下 -->
+    <None Include="..\..\build\AutoGrpc.targets" Pack="true" PackagePath="build\AutoGrpc.targets" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!--
+    把生成器的 Release 产物打进 tools/generator。
+    先确保生成器已构建，再把整份输出（含 deps.json / runtimeconfig.json，
+    缺了它们 `dotnet exec` 起不来）按目录结构收进包。
+  -->
+  <Target Name="PackAutoGrpcGenerator">
+    <MSBuild Projects="..\AutoGrpc.Generator\AutoGrpc.Generator.csproj"
+             Targets="Build"
+             Properties="Configuration=Release" />
+
+    <ItemGroup>
+      <_AutoGrpcGeneratorFiles Include="..\AutoGrpc.Generator\bin\Release\net10.0\**\*.*" />
+      <TfmSpecificPackageFile Include="@(_AutoGrpcGeneratorFiles)">
+        <PackagePath>tools\generator\%(RecursiveDir)%(Filename)%(Extension)</PackagePath>
+      </TfmSpecificPackageFile>
+    </ItemGroup>
+
+    <Message Text="AutoGrpc: 已收集 @(_AutoGrpcGeneratorFiles->Count()) 个生成器文件用于打包" Importance="high" />
+  </Target>
 </Project>

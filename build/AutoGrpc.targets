@@ -1,27 +1,37 @@
 <Project>
 
   <!--
-    AutoGrpc 编译期代码生成管线。
-    在引用了 Grpc.Tools 的项目里 Import 本文件，并设置 <AutoGrpcMode>：
-      Both   = 生成 proto + 服务端绑定 + 强类型客户端（默认，适合契约层程序集）
-      Server = 生成 proto + 服务端绑定
-      Client = 生成 proto + 强类型客户端
-      None   = 完全不生成（适合只做引用方的服务端 / 客户端项目）
+    AutoGrpc 编译期代码生成管线 (v2)。
+    流程：build 生成器 (dotnet build) → 扫描源码 → 产出 .proto + 服务端 Impl（继承 XXXBase 强类型 override）
+         → proto 交给 Grpc.Tools 官方编译器 → 服务端 Impl 显式加入 Compile。
 
-    钩子位置说明：Grpc.Tools 2.85 的编译入口是 Protobuf_Compile（BeforeTargets="BeforeCompile"），
-    并不存在 Protobuf_Generate 这个目标。所以这里统一挂在 PrepareForBuild（早于 BeforeCompile）
-    与 CoreCompile（VS 设计时构建会直接调用它）上，保证 proto 项在 Protobuf_Compile 判定
-    「有没有 proto」之前就已就位。
+    支持的 MSBuild 属性：
+      AutoGrpcMode                = Both | Server | Client | None （默认 Both）
+      AutoGrpcNamespace           = proto csharp_namespace 前缀（默认取 RootNamespace）
+      AutoGrpcDateTimeAsTimestamp = true|false（是否把 DateTime/DateTimeOffset 映射为 google.protobuf.Timestamp，默认 true）
+      AutoGrpcEmitProtosToProject = true|false（是否把生成的 .proto 同步复制到项目根下 ./Protos 目录，默认 false；方便 Go/Python/Java 跨语言使用）
+      AutoGrpcGeneratedDir        = 生成产物目录（默认 obj/AutoGrpc/）
   -->
 
   <PropertyGroup>
     <AutoGrpcMode Condition="'$(AutoGrpcMode)' == ''">Both</AutoGrpcMode>
-
-    <!-- 根命名空间 = DTO 所在命名空间；proto 的 csharp_namespace 会自动取 <根命名空间>.Generated -->
     <AutoGrpcNamespace Condition="'$(AutoGrpcNamespace)' == ''">$(RootNamespace)</AutoGrpcNamespace>
     <AutoGrpcNamespace Condition="'$(AutoGrpcNamespace)' == ''">$(MSBuildProjectName)</AutoGrpcNamespace>
+    <AutoGrpcDateTimeAsTimestamp Condition="'$(AutoGrpcDateTimeAsTimestamp)' == ''">true</AutoGrpcDateTimeAsTimestamp>
+    <AutoGrpcEmitProtosToProject Condition="'$(AutoGrpcEmitProtosToProject)' == ''">false</AutoGrpcEmitProtosToProject>
+
+    <!--
+      生成器定位（两种分发形态都要支持）：
+      1) NuGet 包：生成器随包放在 tools/generator/ 下，此时不要再尝试「编译生成器源码」；
+      2) 源码仓库：从 src/AutoGrpc.Generator 现场构建（Inputs/Outputs 已保证增量）。
+      AutoGrpcUseBundledGenerator=true 时跳过源码构建，直接用包内 DLL。
+    -->
+    <AutoGrpcBundledGeneratorDll Condition="'$(AutoGrpcBundledGeneratorDll)' == ''">$(MSBuildThisFileDirectory)../tools/generator/AutoGrpc.Generator.dll</AutoGrpcBundledGeneratorDll>
+    <AutoGrpcUseBundledGenerator Condition="'$(AutoGrpcUseBundledGenerator)' == '' and Exists('$(AutoGrpcBundledGeneratorDll)')">true</AutoGrpcUseBundledGenerator>
+    <AutoGrpcUseBundledGenerator Condition="'$(AutoGrpcUseBundledGenerator)' == ''">false</AutoGrpcUseBundledGenerator>
 
     <AutoGrpcGeneratorProject Condition="'$(AutoGrpcGeneratorProject)' == ''">$(MSBuildThisFileDirectory)../src/AutoGrpc.Generator/AutoGrpc.Generator.csproj</AutoGrpcGeneratorProject>
+    <AutoGrpcGeneratorDll Condition="'$(AutoGrpcGeneratorDll)' == '' and '$(AutoGrpcUseBundledGenerator)' == 'true'">$(AutoGrpcBundledGeneratorDll)</AutoGrpcGeneratorDll>
     <AutoGrpcGeneratorDll Condition="'$(AutoGrpcGeneratorDll)' == ''">$(MSBuildThisFileDirectory)../src/AutoGrpc.Generator/bin/Release/net10.0/AutoGrpc.Generator.dll</AutoGrpcGeneratorDll>
 
     <AutoGrpcGrpcServices Condition="'$(AutoGrpcGrpcServices)' == '' and '$(AutoGrpcMode)' == 'Server'">Server</AutoGrpcGrpcServices>
@@ -29,51 +39,147 @@
     <AutoGrpcGrpcServices Condition="'$(AutoGrpcGrpcServices)' == ''">Both</AutoGrpcGrpcServices>
   </PropertyGroup>
 
-  <!-- 生成器的源码清单，用于增量判断：只要生成器没改，就不重复编译它 -->
+  <!-- 生成器源码清单，用于增量：生成器不变则不重 build -->
   <ItemGroup>
-    <AutoGrpcGeneratorSource Include="$(MSBuildThisFileDirectory)../src/**/*.cs;$(MSBuildThisFileDirectory)../src/**/*.csproj" />
+    <AutoGrpcGeneratorSource Include="$(MSBuildThisFileDirectory)../src/AutoGrpc.Generator/**/*.cs;$(MSBuildThisFileDirectory)../src/AutoGrpc.Generator/**/*.csproj" />
+    <AutoGrpcBusinessSource  Include="$(MSBuildProjectDirectory)/**/*.cs" Exclude="$(MSBuildProjectDirectory)/**/obj/**;$(MSBuildProjectDirectory)/**/bin/**;$(MSBuildProjectDirectory)/**/AutoGrpc/**" />
   </ItemGroup>
 
-  <!--
-    步骤 0：确定生成目录。
-    必须放在 Target 里取值：$(IntermediateOutputPath) 由 SDK 的 targets 在求值阶段后期才赋值，
-    在 <PropertyGroup> 里直接引用会拿到空串，生成物就会落到项目根目录、被默认 Compile 通配重复包含。
-  -->
   <Target Name="ResolveAutoGrpcDirectories" Condition="'$(AutoGrpcMode)' != 'None'">
     <PropertyGroup>
       <_AutoGrpcBaseDir Condition="'$(IntermediateOutputPath)' != ''">$(IntermediateOutputPath)</_AutoGrpcBaseDir>
       <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">$(BaseIntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">obj/</_AutoGrpcBaseDir>
       <AutoGrpcGeneratedDir Condition="'$(AutoGrpcGeneratedDir)' == ''">$(_AutoGrpcBaseDir)AutoGrpc/</AutoGrpcGeneratedDir>
     </PropertyGroup>
-    <Message Text="AutoGrpc: 生成目录 = $(AutoGrpcGeneratedDir)" Importance="low" />
+    <!-- 关键：把解析结果暴露成"全局属性"。后续目标（IncludeAutoGrpcProtos /
+         IncludeAutoGrpcGeneratedCode / EmitAutoGrpcProtos / Clean）都读这个值，
+         仅在本目标内设置的话它们拿不到，包形态下会拼出空路径。 -->
+    <PropertyGroup>
+      <AutoGrpcGeneratedDir>$(AutoGrpcGeneratedDir)</AutoGrpcGeneratedDir>
+    </PropertyGroup>
   </Target>
 
-  <!-- 步骤 1：构建生成器（独立进程，避免在消费者构建过程中嵌套构建同一解决方案的 Debug 输出） -->
+  <!-- 步骤 1：构建生成器（仅源码仓库形态；NuGet 包已自带编译好的生成器） -->
   <Target Name="BuildAutoGrpcGenerator"
           DependsOnTargets="ResolveAutoGrpcDirectories"
           Inputs="@(AutoGrpcGeneratorSource)"
           Outputs="$(AutoGrpcGeneratorDll)"
-          Condition="'$(AutoGrpcMode)' != 'None'">
-    <Message Text="AutoGrpc: 正在构建代码生成器..." Importance="high" />
+          Condition="'$(AutoGrpcMode)' != 'None' and '$(AutoGrpcUseBundledGenerator)' != 'true' and Exists('$(AutoGrpcGeneratorProject)')">
+    <Message Text="AutoGrpc: 构建代码生成器..." Importance="high" />
     <Exec Command="dotnet build &quot;$(AutoGrpcGeneratorProject)&quot; -c Release --nologo -v quiet"
           StandardOutputImportance="low" StandardErrorImportance="high" />
   </Target>
 
-  <!-- 步骤 2：扫描业务源码，产出 .proto、服务端绑定和强类型客户端 -->
-  <Target Name="RunAutoGrpcGenerator"
-          DependsOnTargets="BuildAutoGrpcGenerator"
-          BeforeTargets="PrepareForBuild;CoreCompile"
+  <!-- 包形态下的存在性校验：生成器缺失时给出可行动的报错，而不是让 Exec 抛底层异常 -->
+  <Target Name="EnsureAutoGrpcGenerator" DependsOnTargets="BuildAutoGrpcGenerator" Condition="'$(AutoGrpcMode)' != 'None'">
+    <Error Condition="!Exists('$(AutoGrpcGeneratorDll)')"
+           Text="AutoGrpc: 未找到代码生成器 '$(AutoGrpcGeneratorDll)'。请引用 AutoGrpc NuGet 包，或确认源码仓库中 src/AutoGrpc.Generator 存在。" />
+  </Target>
+
+  <!--
+    步骤 1.5：把 MSBuild 已算好的编译输入落盘，交给生成器做语义分析。
+    为什么要这一步：生成器需要和「真实编译」看到同一套引用与 global using，
+    否则 DTO 里引用另一个工程的类型时，Roslyn 解析不出来，proto 会生成
+    `Money price = 2;` 却没有 message Money 定义，protoc 直接报类型未定义。
+    这里用 @(ReferencePath)（含项目引用与全部间接包依赖）和 @(Using)（含 ImplicitUsings）。
+
+    挂接点必须是 BeforeCompile：ResolveReferences 才是填充 @(ReferencePath) 的目标，
+    而它自身依赖 PrepareForBuild，所以挂在 PrepareForBuild 之前会构成
+    PrepareForBuild←ResolveReferences←本目标←RunAutoGrpcGenerator←PrepareForBuild 的循环。
+  -->
+  <Target Name="WriteAutoGrpcAnalysisInputs"
+          DependsOnTargets="EnsureAutoGrpcGenerator;ResolveReferences"
+          AfterTargets="ResolveReferences"
           Condition="'$(AutoGrpcMode)' != 'None'">
+    <PropertyGroup>
+      <_AutoGrpcBaseDir Condition="'$(IntermediateOutputPath)' != ''">$(IntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">$(BaseIntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">obj/</_AutoGrpcBaseDir>
+      <AutoGrpcGeneratedDir Condition="'$(AutoGrpcGeneratedDir)' == ''">$(_AutoGrpcBaseDir)AutoGrpc/</AutoGrpcGeneratedDir>
+    </PropertyGroup>
+
     <MakeDir Directories="$(AutoGrpcGeneratedDir)" />
-    <Message Text="AutoGrpc: 正在为 $(MSBuildProjectName) 生成契约（模式 $(AutoGrpcMode)）..." Importance="high" />
-    <Exec Command="dotnet exec &quot;$(AutoGrpcGeneratorDll)&quot; &quot;$(MSBuildProjectDirectory)&quot; &quot;$(AutoGrpcGeneratedDir)&quot; &quot;$(AutoGrpcNamespace)&quot; $(AutoGrpcMode)"
+
+    <!--
+      引用清单：合并两类程序集，各取所长。
+        - ReferencePath：编译实际使用的引用集，含 ProjectReference 与全部传递依赖；
+        - RuntimeCopyLocalItems：真实实现程序集（在 bin 下，含 IL 与常量）。
+      为什么不能只用 ReferencePath：它指向 SDK 的 ref/ 目录（仅元数据的引用程序集），
+      用它做编译时 Roslyn 拿不到枚举成员的常量值，IFieldSymbol.HasConstantValue 为 false，
+      proto 里枚举只剩 `XXX_UNSPECIFIED = 0;`、成员全丢。
+      生成器侧对同名程序集按「优先实现程序集」去重，见 Program.cs 的引用装载逻辑。
+    -->
+    <ItemGroup>
+      <_AutoGrpcRefLines Include="@(RuntimeCopyLocalItems->'%(FullPath)')" />
+      <_AutoGrpcRefLines Include="@(ReferencePath->'%(FullPath)')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(AutoGrpcGeneratedDir)refs.txt"
+                      Lines="@(_AutoGrpcRefLines)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+
+    <!-- global usings：@(Using) 已包含 ImplicitUsings 展开项与项目自定义 global using -->
+    <WriteLinesToFile File="$(AutoGrpcGeneratedDir)usings.txt"
+                      Lines="@(Using)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+  </Target>
+
+  <!--
+    步骤 2：运行生成器（只在业务源码变化时重跑）。
+    只挂 BeforeCompile：它天然晚于 ResolveReferences（@(ReferencePath) 就绪），
+    又与 Grpc.Tools 的 _Protobuf_Compile_BeforeCsCompile 同阶段（靠 DependsOnTargets 保证先跑）。
+    AutoGrpcGeneratedDir 在这里兜底解析：包形态下目标顺序与仓库内不同，
+    仅靠 DependsOnTargets 传下来的属性可能为空，会拼出空路径。
+  -->
+  <Target Name="RunAutoGrpcGenerator"
+          DependsOnTargets="WriteAutoGrpcAnalysisInputs"
+          BeforeTargets="IncludeAutoGrpcProtos"
+          Inputs="@(AutoGrpcBusinessSource);$(AutoGrpcGeneratorDll)"
+          Outputs="$(AutoGrpcGeneratedDir)Protos/autogrpc.proto"
+          Condition="'$(AutoGrpcMode)' != 'None'">
+    <PropertyGroup>
+      <_AutoGrpcBaseDir Condition="'$(IntermediateOutputPath)' != ''">$(IntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">$(BaseIntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">obj/</_AutoGrpcBaseDir>
+      <AutoGrpcGeneratedDir Condition="'$(AutoGrpcGeneratedDir)' == ''">$(_AutoGrpcBaseDir)AutoGrpc/</AutoGrpcGeneratedDir>
+    </PropertyGroup>
+
+    <MakeDir Directories="$(AutoGrpcGeneratedDir)" />
+    <Message Text="AutoGrpc: 生成契约（模式=$(AutoGrpcMode)，输出=$(AutoGrpcGeneratedDir)）..." Importance="high" />
+    <Exec Command="dotnet exec &quot;$(AutoGrpcGeneratorDll)&quot; &quot;$(MSBuildProjectDirectory)&quot; &quot;$(AutoGrpcGeneratedDir)&quot; &quot;$(AutoGrpcNamespace)&quot; $(AutoGrpcMode) $(AutoGrpcDateTimeAsTimestamp) &quot;$(AutoGrpcGeneratedDir)refs.txt&quot; &quot;$(AutoGrpcGeneratedDir)usings.txt&quot;"
           StandardOutputImportance="high" StandardErrorImportance="high" />
   </Target>
 
-  <!-- 步骤 3：把生成的 proto 交给 Grpc.Tools 编译（必须在它判断 @(Protobuf) 是否为空之前完成） -->
+  <!-- 可选：把 proto 复制到项目 Protos/ 目录，方便跨语言使用 -->
+  <Target Name="EmitAutoGrpcProtos"
+          AfterTargets="RunAutoGrpcGenerator"
+          Condition="'$(AutoGrpcMode)' != 'None' and '$(AutoGrpcEmitProtosToProject)' == 'true'">
+    <MakeDir Directories="$(MSBuildProjectDirectory)/Protos" />
+    <Copy SourceFiles="$(AutoGrpcGeneratedDir)Protos/autogrpc.proto"
+          DestinationFiles="$(MSBuildProjectDirectory)/Protos/autogrpc.proto"
+          SkipUnchangedFiles="true" />
+    <Message Text="AutoGrpc: 已同步 proto 到 $(MSBuildProjectDirectory)/Protos/autogrpc.proto" Importance="high" />
+  </Target>
+
+  <!-- 步骤 3：proto 交给 Grpc.Tools
+       必须显式挂在 _Protobuf_Compile_BeforeCsCompile 之前：NuGet 包形态下本 targets 的
+       导入位置在 Grpc.Tools 之后，只写 BeforeCompile 会排在 protoc 之后执行，
+       导致 proto 从未被编译，生成代码里引用的消息类型全部缺失（CS0234）。 -->
   <Target Name="IncludeAutoGrpcProtos"
           DependsOnTargets="RunAutoGrpcGenerator"
+          AfterTargets="ResolveReferences"
           Condition="'$(AutoGrpcMode)' != 'None'">
+    <!-- 目录必须在本目标内独立算一遍：属性若只在某个目标内赋值，
+         其它目标拿不到（包形态下自动导入顺序不同，曾因此拼出空路径，
+         使 proto 从未被加入编译）。 -->
+    <PropertyGroup>
+      <_AutoGrpcBaseDir Condition="'$(IntermediateOutputPath)' != ''">$(IntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">$(BaseIntermediateOutputPath)</_AutoGrpcBaseDir>
+      <_AutoGrpcBaseDir Condition="'$(_AutoGrpcBaseDir)' == ''">obj/</_AutoGrpcBaseDir>
+      <AutoGrpcGeneratedDir Condition="'$(AutoGrpcGeneratedDir)' == ''">$(_AutoGrpcBaseDir)AutoGrpc/</AutoGrpcGeneratedDir>
+    </PropertyGroup>
     <ItemGroup>
       <Protobuf Include="$(AutoGrpcGeneratedDir)Protos/*.proto"
                 GrpcServices="$(AutoGrpcGrpcServices)"
@@ -81,21 +187,19 @@
                 Access="Public"
                 Visible="false" />
     </ItemGroup>
-    <Message Text="AutoGrpc: 已把 @(Protobuf->Count()) 个 proto 文件加入 gRPC 编译" Importance="high" />
   </Target>
 
-  <!-- 步骤 4：把生成的服务端绑定 / 客户端源码显式加入编译 -->
+  <!-- 步骤 4：生成的服务端/客户端绑定 C# 文件加入 Compile -->
   <Target Name="IncludeAutoGrpcGeneratedCode"
           DependsOnTargets="IncludeAutoGrpcProtos"
-          BeforeTargets="PrepareForBuild;CoreCompile"
+          BeforeTargets="BeforeCompile"
           Condition="'$(AutoGrpcMode)' != 'None'">
     <ItemGroup>
-      <Compile Include="$(AutoGrpcGeneratedDir)*.cs" Visible="false" />
+      <Compile Include="$(AutoGrpcGeneratedDir)*.g.cs" Visible="false" />
     </ItemGroup>
-    <Message Text="AutoGrpc: 已把生成的 C# 绑定代码加入编译（$(AutoGrpcGeneratedDir)*.cs）" Importance="high" />
   </Target>
 
-  <!-- 清理时一并删掉生成目录 -->
+  <!-- Clean 时清掉生成物 -->
   <Target Name="CleanAutoGrpcGenerated" AfterTargets="CoreClean" Condition="'$(AutoGrpcMode)' != 'None'">
     <RemoveDir Directories="$(AutoGrpcGeneratedDir)" Condition="'$(AutoGrpcGeneratedDir)' != ''" />
   </Target>

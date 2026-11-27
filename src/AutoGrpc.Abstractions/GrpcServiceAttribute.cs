@@ -19,11 +19,25 @@ namespace AutoGrpc
 
         /// <summary>proto 包名，默认由项目根命名空间推导。</summary>
         public string? Package { get; set; }
+
+        /// <summary>
+        /// 是否将 DateTime/DateTimeOffset 映射为 google.protobuf.Timestamp（默认 true）。
+        /// 为 false 时映射为 RFC3339 字符串。
+        /// </summary>
+        public bool DateTimeAsTimestamp { get; set; } = true;
     }
 
     /// <summary>标记一个方法忽略，不被注册为 RPC 方法。</summary>
     [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
     public sealed class GrpcIgnoreAttribute : Attribute { }
+
+    /// <summary>显式指定 RPC 方法名（默认取 C# 方法名）。</summary>
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+    public sealed class GrpcMethodAttribute : Attribute
+    {
+        public string Name { get; }
+        public GrpcMethodAttribute(string name) => Name = name;
+    }
 
     /// <summary>
     /// 标记 DTO 字段的 proto 字段编号，若不指定则按声明顺序自动编号。
@@ -39,6 +53,23 @@ namespace AutoGrpc
     /// <summary>标记一个属性不属于 proto 消息（不参与序列化）。</summary>
     [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field, AllowMultiple = false, Inherited = false)]
     public sealed class GrpcIgnoreFieldAttribute : Attribute { }
+
+    /// <summary>
+    /// 标记该属性使用 proto3 optional 语义（显式区分未设置与零值）。
+    /// 仅对值类型生效；引用类型与 Nullable<T> 默认已经是 optional 语义。
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field, AllowMultiple = false, Inherited = false)]
+    public sealed class GrpcOptionalAttribute : Attribute { }
+
+    /// <summary>
+    /// 标记一组属性构成 oneof 联合类型。同一 groupName 的字段在同一时刻只能有一个被设置。
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Property | AttributeTargets.Field, AllowMultiple = false, Inherited = false)]
+    public sealed class GrpcOneOfAttribute : Attribute
+    {
+        public string GroupName { get; }
+        public GrpcOneOfAttribute(string groupName) => GroupName = groupName;
+    }
 
     /// <summary>
     /// 标记一个异常类为 gRPC 业务异常，自动映射到指定的 StatusCode。
@@ -60,55 +91,63 @@ namespace AutoGrpc
 
         /// <summary>是否启用详细异常信息，默认关闭以避免泄露堆栈，开发环境可开启。</summary>
         public bool EnableDetailedErrors { get; set; }
-
-        /// <summary>全局过滤器类型列表，按注册顺序执行。</summary>
-        public List<Type> GlobalFilters { get; } = new List<Type>();
-
-        /// <summary>
-        /// 是否为所有已注册的 AutoGrpc 服务启用 gRPC-Web 支持。
-        /// 启用后浏览器 JS / Blazor / 走 HTTP/1.1 的代理可以直接调用本服务，无需 Envoy 转发。
-        /// 同时会自动插入 UseGrpcWeb 中间件；若你已自行注册过该中间件，保持默认 false 即可。
-        /// 默认 true（默认开，对原有 gRPC HTTP/2 客户端无影响）。
-        /// </summary>
-        public bool EnableGrpcWeb { get; set; } = true;
-
-        /// <summary>
-        /// 允许调用本服务的跨域来源列表（CORS）。
-        /// 浏览器 gRPC-Web 调用必须经过 CORS；填入前端站点源地址（如 "https://app.example.com"）。
-        /// "*" 表示允许任意来源（仅适合开发环境）；留空则不配置 CORS，由宿主自行处理。
-        /// </summary>
-        public List<string> GrpcWebAllowedOrigins { get; } = new List<string>();
     }
 
     /// <summary>
-    /// gRPC 过滤器接口，用于实现日志、鉴权、参数校验等横切逻辑。
-    /// 支持全局注册、服务级 [GrpcFilter] 和方法级 [GrpcFilter]。
+    /// 所有 AutoGrpc 生成客户端的基础接口，便于统一注入与拦截。
     /// </summary>
-    public interface IGrpcFilter
+    public interface IGrpcClient
     {
-        ValueTask<object?> InvokeAsync(GrpcFilterContext context, Func<ValueTask<object?>> next);
+        /// <summary>底层 CallInvoker（用于高级场景，如自定义拦截器）。</summary>
+        global::Grpc.Core.CallInvoker? CallInvoker { get; }
     }
 
-    /// <summary>gRPC 过滤器上下文。</summary>
-    public abstract class GrpcFilterContext
+    /// <summary>
+    /// 生成器打在强类型客户端上的元数据，显式声明「接口 → 实现 → 原生 gRPC 客户端」三元组。
+    /// <para>
+    /// 有了它，DI 注册不再需要靠「找唯一的单参数构造函数」去反推底层客户端类型——
+    /// 构造函数签名一改就失效的脆弱做法被彻底去掉。
+    /// </para>
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = false, Inherited = false)]
+    public sealed class AutoGrpcClientAttribute : Attribute
     {
-        /// <summary>当前调用的服务类型。</summary>
-        public abstract Type ServiceType { get; }
-        /// <summary>当前调用的方法名。</summary>
-        public abstract string MethodName { get; }
-        /// <summary>调用参数列表。</summary>
-        public abstract object?[] Arguments { get; }
-        /// <summary>gRPC 服务调用上下文。</summary>
-        public abstract global::Grpc.Core.ServerCallContext ServerCallContext { get; }
-        /// <summary>取消令牌。</summary>
-        public CancellationToken CancellationToken => ServerCallContext.CancellationToken;
+        /// <summary>对外暴露的客户端接口类型（IXxxClient）。</summary>
+        public Type InterfaceType { get; }
+
+        /// <summary>Grpc.Tools 生成的原生客户端类型。</summary>
+        public Type NativeClientType { get; }
+
+        public AutoGrpcClientAttribute(Type interfaceType, Type nativeClientType)
+        {
+            InterfaceType = interfaceType;
+            NativeClientType = nativeClientType;
+        }
     }
 
-    /// <summary>标记服务类或方法使用指定的过滤器。</summary>
-    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method, AllowMultiple = true, Inherited = true)]
-    public sealed class GrpcFilterAttribute : Attribute
+    /// <summary>
+    /// 辅助访问原生 gRPC 客户端的受保护成员。
+    /// <para>
+    /// Grpc.Tools 生成的强类型客户端继承自 <c>Grpc.Core.ClientBase</c>，
+    /// 而 <c>CallInvoker</c> 在该基类上是 protected，外部无法直接访问，
+    /// 这里通过反射读取（只在构造/首次访问时调用一次，反射结果被缓存）。
+    /// </para>
+    /// </summary>
+    public static class GrpcClientInspector
     {
-        public Type FilterType { get; }
-        public GrpcFilterAttribute(Type filterType) => FilterType = filterType;
+        private static readonly global::System.Reflection.PropertyInfo? s_callInvoker =
+            typeof(global::Grpc.Core.ClientBase).GetProperty(
+                "CallInvoker",
+                global::System.Reflection.BindingFlags.Instance
+                | global::System.Reflection.BindingFlags.Public
+                | global::System.Reflection.BindingFlags.NonPublic);
+
+        /// <summary>读取原生客户端底层的 CallInvoker；取不到时返回 null。</summary>
+        public static global::Grpc.Core.CallInvoker? GetCallInvoker(object? nativeClient)
+        {
+            if (nativeClient == null || s_callInvoker == null) return null;
+            return s_callInvoker.GetValue(nativeClient) as global::Grpc.Core.CallInvoker;
+        }
     }
+
 }

@@ -1,22 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
-    <!-- 契约层的根命名空间 = DTO 所在命名空间；生成的 proto 消息会落到 AutoGrpc.Sample.Generated -->
     <RootNamespace>AutoGrpc.Sample</RootNamespace>
-    <!-- Both：同时生成 proto、服务端绑定和强类型客户端，服务端与客户端共享这一份契约程序集 -->
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <!-- 契约层只出 proto，不生成服务端/客户端绑定代码 -->
     <AutoGrpcMode>Both</AutoGrpcMode>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- AutoGrpc 标记特性 [GrpcService]/[GrpcField]/[GrpcIgnore] 等（netstandard2.0，零传递依赖） -->
+    <ProjectReference Include="..\..\src\AutoGrpc.Abstractions\AutoGrpc.Abstractions.csproj" />
+    <!-- proto 序列化与 Well-Known Types -->
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <!-- gRPC 客户端/服务端共用的核心 API（CallContext/Status 等），不含服务端绑定 -->
     <PackageReference Include="Grpc.Core.Api" Version="2.85.0" />
+    <!-- proto 编译：让 Grpc.Tools 把生成的 autogrpc.proto 编译为 C# 强类型类 -->
     <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="All" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <ProjectReference Include="../../src/AutoGrpc.Abstractions/AutoGrpc.Abstractions.csproj" />
   </ItemGroup>
 
   <Import Project="../../build/AutoGrpc.targets" />

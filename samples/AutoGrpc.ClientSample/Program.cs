@@ -1,7 +1,7 @@
 using AutoGrpc;
 using AutoGrpc.Sample;
 using Grpc.Core;
-
+using Grpc.Net.ClientFactory;
 var builder = Host.CreateApplicationBuilder(args);
 
 // 示例里只关心调用结果，把 HttpClient / gRPC 的框架日志压到 Warning
@@ -15,15 +15,14 @@ builder.Logging.SetMinimumLevel(LogLevel.Warning);
 builder.Services.AddAutoGrpcClient<UserServiceClient>(new Uri("http://localhost:5001"));
 builder.Services.AddAutoGrpcClient<HealthCheckClient>(new Uri("http://localhost:5001"));
 builder.Services.AddAutoGrpcClient<CalculatorServiceClient>(new Uri("http://localhost:5001"));
-
 var host = builder.Build();
 var client = host.Services.GetRequiredService<UserServiceClient>();
-var health = host.Services.GetRequiredService<HealthCheckClient>();
-var calculator = host.Services.GetRequiredService<CalculatorServiceClient>();
+var health = host.Services.GetRequiredService<IHealthCheckClient>();
+var calculator = host.Services.GetRequiredService<ICalculatorServiceClient>();
 
 Console.WriteLine("== 一元调用 ==");
 var user = await client.GetUser(1);
-Console.WriteLine($"GetUser -> {user.Id} {user.Name} {user.Status} 部门={string.Join("/", user.Metadata)}");
+Console.WriteLine($"GetUser -> {user.Id} {user.Name} {user.Status} {user.Price}部门={string.Join("/", user.Metadata)}");
 
 Console.WriteLine();
 Console.WriteLine("== 多参数一元调用 ==");
@@ -56,7 +55,7 @@ Console.WriteLine($"HealthCheck -> {await health.Check()}");
 Console.WriteLine();
 Console.WriteLine("== 契约直接标在类上（不写接口）==");
 Console.WriteLine($"Add -> {await calculator.Add(2, 3)}");
-Console.WriteLine($"Divide -> {await calculator.Divide(7m, 2m)}");
+Console.WriteLine($"Multiply -> {await calculator.Multiply(2, 3, 4)}");
 
 Console.WriteLine();
 Console.WriteLine("== 业务异常自动映射成 gRPC 状态码 ==");
