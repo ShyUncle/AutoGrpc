@@ -12,6 +12,12 @@ namespace AutoGrpc
 {
     public static class AutoGrpcServiceCollectionExtensions
     {
+        public static IServiceCollection AddAutoGrpc(
+    this IServiceCollection services,
+    params Assembly[] assemblies)
+        {
+            return services.AddAutoGrpc(null, assemblies);
+        }
         /// <summary>
         /// 自动扫描并注册所有标记了 [GrpcService] 的业务类（或标记接口的实现类）。
         /// 不传程序集时，扫描当前已加载的全部程序集，因此契约层与服务端分层部署也能正确发现。
@@ -21,6 +27,7 @@ namespace AutoGrpc
             Action<AutoGrpcOptions>? configure = null,
             params Assembly[] assemblies)
         {
+
             var options = new AutoGrpcOptions();
             configure?.Invoke(options);
 
@@ -32,8 +39,11 @@ namespace AutoGrpc
             }
 
             var scanned = assemblies is { Length: > 0 } ? assemblies : AppDomain.CurrentDomain.GetAssemblies();
+            // 程序集扫描在启动阶段只做一次：后续三轮注册复用同一份类型快照，
+            // 避免 GetTypes() 对每个程序集重复反射。
+            var allTypes = scanned.SelectMany(SafeGetTypes).ToArray();
 
-            foreach (var implType in scanned.SelectMany(SafeGetTypes))
+            foreach (var implType in allTypes)
             {
                 if (implType.IsClass && !implType.IsAbstract &&
                     implType.Name.EndsWith("GrpcImpl", StringComparison.Ordinal))
@@ -42,15 +52,14 @@ namespace AutoGrpc
                 }
             }
 
-            foreach (var serviceType in scanned.SelectMany(SafeGetTypes))
+            foreach (var serviceType in allTypes)
             {
                 var attribute = serviceType.GetCustomAttribute<GrpcServiceAttribute>(inherit: false);
                 if (attribute == null) continue;
 
                 if (serviceType.IsInterface)
                 {
-                    var implementations = scanned
-                        .SelectMany(SafeGetTypes)
+                    var implementations = allTypes
                         .Where(t => t.IsClass && !t.IsAbstract && serviceType.IsAssignableFrom(t))
                         .ToList();
 

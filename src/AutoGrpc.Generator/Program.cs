@@ -49,7 +49,15 @@ namespace AutoGrpc.Generator
             }
 
             ProtoNameByCs.Clear();
+            s_model = null;
             var model = Analyze(srcDir, rootNs, dateAsTs, refsFile, usingsFile);
+            s_model = model;
+
+            // DTO ↔ proto 的字段级映射集中在一个文件里，服务端/客户端生成代码直接静态调用，
+            // 热路径不再走 DtoMapper 的反射缓存。
+            var mappingPath = Path.Combine(outDir, "AutoGrpcMappings.g.cs");
+            File.WriteAllText(mappingPath, BuildMappings(model), Encoding.UTF8);
+            Log("mappings -> " + mappingPath);
 
             var protoPath = Path.Combine(protoDir, "autogrpc.proto");
             File.WriteAllText(protoPath, BuildProto(model), Encoding.UTF8);
@@ -119,7 +127,8 @@ namespace AutoGrpc.Generator
         }
         class DtoModel
         {
-            public string CsName="", Ns="", ProtoName="", RootNs=""; public List<FieldModel> Fields=new();
+            public string CsName="", Ns="", ProtoName="", RootNs="", CsFullName=""; public bool DateAsTs=true;
+            public List<FieldModel> Fields=new();
             public string GenNs => RootNs+".AutoGrpcGenerated";
         }
         class EnumModel { public string CsName="", Ns="", ProtoName="", RootNs=""; public List<(string n, int v)> Mem=new(); public string GenNs => RootNs+".AutoGrpcGenerated"; }
@@ -762,10 +771,10 @@ namespace AutoGrpc.Generator
                 ValKind.Ts => "Google.Protobuf.WellKnownTypes.Timestamp",
                 ValKind.Dur => "Google.Protobuf.WellKnownTypes.Duration",
                 ValKind.Any => "Google.Protobuf.WellKnownTypes.Any",
-                ValKind.Wkt => CsProtoType(t, svc.Ns, svc.DateAsTs),
+                ValKind.Wkt => CsProtoType(t, svc.RootNs, svc.DateAsTs),
                 ValKind.Enum => svc.GenNs + "." + GetProtoName(inner),
-                ValKind.Message => CsProtoType(t, svc.Ns, svc.DateAsTs),
-                _ => CsProtoType(t, svc.Ns, svc.DateAsTs),
+                ValKind.Message => CsProtoType(t, svc.RootNs, svc.DateAsTs),
+                _ => CsProtoType(t, svc.RootNs, svc.DateAsTs),
             };
         }
 
@@ -776,6 +785,8 @@ namespace AutoGrpc.Generator
         // 全限定 CLR 类型名 -> 去重后的 proto 类型名。Analyze 阶段填充，proto/C# 生成阶段统一读取，
         // 保证「同名不同命名空间的 DTO」在 proto 与生成的 C# 引用中始终一致且不冲突。
         static readonly Dictionary<string,string> ProtoNameByCs = new(StringComparer.Ordinal);
+        // 单次生成过程中的模型上下文：供生成阶段（含字段映射辅助方法）查询 DTO 元数据。
+        static AnalyzeResult? s_model;
         // 无 MSBuild global-using 清单时的兜底命名空间（仅覆盖最常见基础集，保证离线/无清单仍可工作）。
         static readonly string[] FallbackUsings = new[]
         {
@@ -853,7 +864,15 @@ namespace AutoGrpc.Generator
             var protoName = acc != null ? AllocateProtoName(sym.Name, acc.ProtoNamePool)
                                         : (IsValidProtoIdent(sym.Name) ? sym.Name : SanitizeProtoIdent(sym.Name, "T"));
             ProtoNameByCs[sym.ToDisplayString()] = protoName;
-            var d = new DtoModel { CsName = sym.Name, Ns = sym.ContainingNamespace?.ToDisplayString() ?? "", ProtoName = protoName, RootNs = rootNs };
+            var d = new DtoModel
+            {
+                CsName = sym.Name,
+                Ns = sym.ContainingNamespace?.ToDisplayString() ?? "",
+                ProtoName = protoName,
+                RootNs = rootNs,
+                CsFullName = BizCs(sym),
+                DateAsTs = dateAsTs,
+            };
 
             var props = sym.GetMembers().OfType<IPropertySymbol>()
                 .Where(p => p.DeclaredAccessibility == Accessibility.Public && !p.IsStatic
@@ -941,6 +960,245 @@ namespace AutoGrpc.Generator
             foreach (var f in sym.GetMembers().OfType<IFieldSymbol>().Where(x => x.IsConst && x.HasConstantValue))
                 e.Mem.Add((f.Name, Convert.ToInt32(f.ConstantValue)));
             return e;
+        }
+
+        // ---------- 字段级映射：编译期产出静态赋值代码，替代运行时反射映射 ----------
+
+        /// <summary>类型是否有生成好的映射方法（框架/第三方类型没有时回落到 DtoMapper）。</summary>
+        static bool HasMapping(ITypeSymbol t)
+            => s_model != null && s_model.DtoByCs.ContainsKey(t.ToDisplayString());
+
+        static string MapMethodRef(bool toProto, ITypeSymbol t)
+        {
+            var model = s_model!;
+            var name = GetProtoName(t);
+            if (string.IsNullOrEmpty(name)) name = SanitizeProtoIdent(t.Name, "T");
+            return $"global::{model.RootNs}.AutoGrpcGenerated.AutoGrpcMappings.{(toProto ? "ToProto_" : "FromProto_")}{name}";
+        }
+
+        /// <summary>
+        /// Timestamp 按「墙上时间原样」传递：DateTime 不做 ToUniversalTime 平移，
+        /// 统一用 SpecifyKind(Utc) 把时钟数字原样写入，解包 ToDateTime() 再原样读出。
+        /// 这样 DateTime.Now(本地 15:51) 在服务端拿到的仍是 15:51，不会因时区差 8 小时。
+        /// Utc / Unspecified 输入本来就不平移，行为与旧版一致。
+        /// DateTimeOffset 仍走标准 FromDateTimeOffset（时间点语义，保留 offset 折算）。
+        /// </summary>
+        static string TimestampFromExpr(string expr, bool isOffset)
+            => isOffset
+                ? $"Google.Protobuf.WellKnownTypes.Timestamp.FromDateTimeOffset({expr})"
+                : $"Google.Protobuf.WellKnownTypes.Timestamp.FromDateTime(System.DateTime.SpecifyKind({expr}, System.DateTimeKind.Utc))";
+
+        static string MapFactoryRef(ITypeSymbol t)
+        {
+            var model = s_model!;
+            var name = GetProtoName(t);
+            if (string.IsNullOrEmpty(name)) name = SanitizeProtoIdent(t.Name, "T");
+            return $"global::{model.RootNs}.AutoGrpcGenerated.AutoGrpcMappings.NewFromProto_{name}";
+        }
+
+        /// <summary>生成“把单个业务值写入 proto 字段”的语句；Message 走生成的映射方法。</summary>
+        static void WriteInlinePackValue(StringBuilder sb, string target, string src, ITypeSymbol type, ServiceModel svc, string pad)
+        {
+            // protoc 的 C# 生成器把 google.protobuf.*Value 字段直接生成为 T?/string，
+            // 因此这里必须写字段值本身，而不是包装消息对象。
+            if (Classify(type, svc.DateAsTs) == ValKind.Wkt)
+            {
+                var inner = UnwrapNullable(type)!;
+                sb.AppendLine(IsStringCarried(inner)
+                    ? $"{pad}{target} = {src} == null ? null : {PackStringExpr(src + ".Value", inner)};"
+                    : $"{pad}{target} = {src};");
+                return;
+            }
+            if (Classify(type, svc.DateAsTs) == ValKind.Message && HasMapping(type))
+            {
+                sb.AppendLine($"{pad}{target} = new {CsProtoType(type, svc.RootNs, svc.DateAsTs)}();");
+                sb.AppendLine($"{pad}{MapMethodRef(true, type)}({src}, {target});");
+            }
+            else WritePack(sb, target, src, type, svc, ProtoFieldCsType(type, svc), pad);
+        }
+
+        static void WriteInlinePackField(StringBuilder sb, FieldModel f, string src, string dst, ServiceModel svc, string pad)
+        {
+            switch (f.Kind)
+            {
+                case ValKind.Repeated:
+                    {
+                        var elem = f.ElemSym!;
+                        sb.AppendLine($"{pad}{dst}.Clear();");
+                        sb.AppendLine($"{pad}foreach (var __e in {src})");
+                        sb.AppendLine($"{pad}{{");
+                        sb.AppendLine($"{pad}    var __p = default({ProtoFieldCsType(elem, svc)});");
+                        WriteInlinePackValue(sb, "__p", "__e", elem, svc, pad + "    ");
+                        sb.AppendLine($"{pad}    {dst}.Add(__p);");
+                        sb.AppendLine($"{pad}}}");
+                        break;
+                    }
+                case ValKind.Map:
+                    {
+                        var mk = f.MkSym!; var mv = f.MvSym!;
+                        sb.AppendLine($"{pad}{dst}.Clear();");
+                        sb.AppendLine($"{pad}foreach (var __kv in {src})");
+                        sb.AppendLine($"{pad}{{");
+                        sb.AppendLine($"{pad}    var __k = default({ProtoFieldCsType(mk, svc)});");
+                        WriteInlinePackValue(sb, "__k", "__kv.Key", mk, svc, pad + "    ");
+                        sb.AppendLine($"{pad}    var __v = default({ProtoFieldCsType(mv, svc)});");
+                        WriteInlinePackValue(sb, "__v", "__kv.Value", mv, svc, pad + "    ");
+                        sb.AppendLine($"{pad}    {dst}[__k] = __v;");
+                        sb.AppendLine($"{pad}}}");
+                        break;
+                    }
+                case ValKind.Wkt:
+                    WriteInlinePackValue(sb, dst, src, f.Sym!, svc, pad);
+                    break;
+                case ValKind.Ts when f.Nullable:
+                    {
+                        var typeName = f.Sym!.ToDisplayString();
+                        var from = TimestampFromExpr($"{src}.Value", typeName.Contains("DateTimeOffset", StringComparison.Ordinal));
+                        sb.AppendLine($"{pad}{dst} = {src}.HasValue ? {from} : null;");
+                        break;
+                    }
+                case ValKind.Dur when f.Nullable:
+                    sb.AppendLine($"{pad}{dst} = {src}.HasValue ? Google.Protobuf.WellKnownTypes.Duration.FromTimeSpan({src}.Value) : null;");
+                    break;
+                case ValKind.Message when HasMapping(f.Sym!):
+                    // protoc 的消息字段默认 null，必须先实例化再填值；语义与 DtoMapper 旧路径一致。
+                    sb.AppendLine($"{pad}{dst} = new {CsProtoType(f.Sym!, svc.RootNs, svc.DateAsTs)}();");
+                    sb.AppendLine($"{pad}if ({src} != null) {MapMethodRef(true, f.Sym!)}({src}, {dst});");
+                    break;
+                default:
+                    WritePack(sb, dst, src, f.Sym!, svc, ProtoFieldCsType(f.Sym!, svc), pad);
+                    break;
+            }
+        }
+
+        /// <summary>生成“把单个 proto 值写入业务字段”的语句；Message 走生成的映射方法。</summary>
+        static void WriteInlineUnpackValue(StringBuilder sb, string target, string src, ITypeSymbol type, ServiceModel svc, string pad)
+        {
+            if (Classify(type, svc.DateAsTs) == ValKind.Wkt)
+            {
+                var inner = UnwrapNullable(type)!;
+                sb.AppendLine(IsStringCarried(inner)
+                    ? $"{pad}{target} = {UnpackStringExpr(src, type)};"
+                    : $"{pad}{target} = {src};");
+                return;
+            }
+            if (Classify(type, svc.DateAsTs) == ValKind.Message && HasMapping(type))
+            {
+                sb.AppendLine($"{pad}{target} = new {type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}();");
+                sb.AppendLine($"{pad}{MapMethodRef(false, type)}({src}, {target});");
+            }
+            else sb.AppendLine($"{pad}{target} = {MapUnpackExpr(src, type, svc)};");
+        }
+
+        static void WriteInlineUnpackField(StringBuilder sb, FieldModel f, string src, string dst, ServiceModel svc, string pad)
+        {
+            switch (f.Kind)
+            {
+                case ValKind.Repeated:
+                    {
+                        var elem = f.ElemSym!;
+                        var biz = elem.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                        var listVar = "__list_" + SanitizeProtoIdent(f.CsName, "f");
+                        sb.AppendLine($"{pad}var {listVar} = new System.Collections.Generic.List<{biz}>();");
+                        sb.AppendLine($"{pad}foreach (var __p in {src})");
+                        sb.AppendLine($"{pad}{{");
+                        sb.AppendLine($"{pad}    var __b = default({biz});");
+                        WriteInlineUnpackValue(sb, "__b", "__p", elem, svc, pad + "    ");
+                        sb.AppendLine($"{pad}    {listVar}.Add(__b);");
+                        sb.AppendLine($"{pad}}}");
+                        sb.AppendLine($"{pad}{dst} = {(f.Sym is IArrayTypeSymbol ? listVar + ".ToArray()" : listVar)};");
+                        break;
+                    }
+                case ValKind.Map:
+                    {
+                        var mk = f.MkSym!; var mv = f.MvSym!;
+                        var kb = mk.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                        var vb = mv.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                        var dictVar = "__dict_" + SanitizeProtoIdent(f.CsName, "f");
+                        sb.AppendLine($"{pad}var {dictVar} = new System.Collections.Generic.Dictionary<{kb}, {vb}>();");
+                        sb.AppendLine($"{pad}foreach (var __kv in {src})");
+                        sb.AppendLine($"{pad}{{");
+                        sb.AppendLine($"{pad}    var __k = default({kb});");
+                        WriteInlineUnpackValue(sb, "__k", "__kv.Key", mk, svc, pad + "    ");
+                        sb.AppendLine($"{pad}    var __v = default({vb});");
+                        WriteInlineUnpackValue(sb, "__v", "__kv.Value", mv, svc, pad + "    ");
+                        sb.AppendLine($"{pad}    {dictVar}[__k] = __v;");
+                        sb.AppendLine($"{pad}}}");
+                        sb.AppendLine($"{pad}{dst} = {dictVar};");
+                        break;
+                    }
+                case ValKind.Wkt:
+                    WriteInlineUnpackValue(sb, dst, src, f.Sym!, svc, pad);
+                    break;
+                case ValKind.Ts when f.Nullable:
+                    {
+                        var typeName = f.Sym!.ToDisplayString();
+                        var to = typeName.Contains("DateTimeOffset", StringComparison.Ordinal)
+                            ? $"{src}.ToDateTimeOffset()" : $"{src}.ToDateTime()";
+                        sb.AppendLine($"{pad}{dst} = {src} == null ? ({typeName})null : {to};");
+                        break;
+                    }
+                case ValKind.Dur when f.Nullable:
+                    sb.AppendLine($"{pad}{dst} = {src} == null ? ({f.Sym!.ToDisplayString()})null : {src}.ToTimeSpan();");
+                    break;
+                case ValKind.Message when HasMapping(f.Sym!):
+                    sb.AppendLine($"{pad}{dst} = {src} == null"
+                        + $" ? new {f.Sym!.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}()"
+                        + $" : {MapFactoryRef(f.Sym!)}({src});");
+                    break;
+                default:
+                    sb.AppendLine($"{pad}{dst} = {MapUnpackExpr(src, f.Sym!, svc)};");
+                    break;
+            }
+        }
+
+        /// <summary>为每个 DTO 生成两个静态方法：业务 DTO → proto message、proto message → 业务 DTO。</summary>
+        static string BuildMappings(AnalyzeResult m)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("// <auto-generated by AutoGrpc v2 />");
+            sb.AppendLine("#nullable enable");
+            sb.AppendLine("using System;");
+            sb.AppendLine("using System.Linq;");
+            sb.AppendLine("using System.Collections.Generic;");
+            sb.AppendLine();
+            sb.AppendLine($"namespace {m.RootNs}.AutoGrpcGenerated");
+            sb.AppendLine("{");
+            sb.AppendLine("    [global::System.CodeDom.Compiler.GeneratedCode(\"AutoGrpc\",\"2.0\")]");
+            sb.AppendLine("    internal static class AutoGrpcMappings");
+            sb.AppendLine("    {");
+            foreach (var d in m.Dtos)
+            {
+                var svc = new ServiceModel { Ns = m.RootNs, RootNs = m.RootNs, DateAsTs = d.DateAsTs };
+                var protoType = $"{m.RootNs}.AutoGrpcGenerated.{d.ProtoName}";
+                var suffix = d.ProtoName;
+
+                sb.AppendLine($"        internal static void ToProto_{suffix}({d.CsFullName} src, {protoType} dst)");
+                sb.AppendLine("        {");
+                foreach (var f in d.Fields)
+                    WriteInlinePackField(sb, f, "src." + f.CsName, "dst." + PascalFirst(f.ProtoName), svc, "            ");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+
+                sb.AppendLine($"        internal static void FromProto_{suffix}({protoType} src, {d.CsFullName} dst)");
+                sb.AppendLine("        {");
+                foreach (var f in d.Fields)
+                    WriteInlineUnpackField(sb, f, "src." + PascalFirst(f.ProtoName), "dst." + f.CsName, svc, "            ");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+
+                // 单参数工厂重载：流式映射直接传方法组，委托可缓存，无需每次构造 DTO。
+                sb.AppendLine($"        internal static {d.CsFullName} NewFromProto_{suffix}({protoType} src)");
+                sb.AppendLine("        {");
+                sb.AppendLine($"            var dst = new {d.CsFullName}();");
+                sb.AppendLine($"            FromProto_{suffix}(src, dst);");
+                sb.AppendLine("            return dst;");
+                sb.AppendLine("        }");
+                sb.AppendLine();
+            }
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            return sb.ToString();
         }
 
         // ---------- Proto generation ----------
@@ -1164,8 +1422,8 @@ namespace AutoGrpc.Generator
             sb.AppendLine($"    [global::System.CodeDom.Compiler.GeneratedCode(\"AutoGrpc\",\"{V}\")]");
             sb.AppendLine($"    internal sealed class {svc.RpcName}GrpcImpl : {svc.BaseClassName}");
             sb.AppendLine("    {");
-            sb.AppendLine("        private readonly IServiceProvider _sp;");
-            sb.AppendLine($"        public {svc.RpcName}GrpcImpl(IServiceProvider sp) => _sp = sp;");
+            sb.AppendLine($"        private readonly global::{svc.CsFullName} _impl;");
+            sb.AppendLine($"        public {svc.RpcName}GrpcImpl(global::{svc.CsFullName} impl) => _impl = impl;");
             sb.AppendLine();
             foreach (var mm in svc.Methods) WriteServerMethod(sb, svc, mm);
             // exception mapping
@@ -1185,15 +1443,10 @@ namespace AutoGrpc.Generator
             sb.AppendLine("        {");
             sb.AppendLine("            while (await reader.MoveNext(ct)) yield return reader.Current;");
             sb.AppendLine("        }");
-            sb.AppendLine("        private static async IAsyncEnumerable<TBiz> MapMessageStream<TProto, TBiz>(IAsyncEnumerable<TProto> src)");
-            sb.AppendLine("            where TProto : global::Google.Protobuf.IMessage where TBiz : new()");
+            sb.AppendLine("        private static async IAsyncEnumerable<TBiz> MapMessageStream<TProto, TBiz>(IAsyncEnumerable<TProto> src, System.Func<TProto, TBiz> map)");
+            sb.AppendLine("            where TProto : global::Google.Protobuf.IMessage");
             sb.AppendLine("        {");
-            sb.AppendLine("            await foreach (var __item in src)");
-            sb.AppendLine("            {");
-            sb.AppendLine("                var __biz = new TBiz();");
-            sb.AppendLine("                global::AutoGrpc.DtoMapper.PopulateDto(__item, __biz);");
-            sb.AppendLine("                yield return __biz;");
-            sb.AppendLine("            }");
+            sb.AppendLine("            await foreach (var __item in src) yield return map(__item);");
             sb.AppendLine("        }");
             sb.AppendLine("        private static async IAsyncEnumerable<TBiz> MapEnumStream<TProto, TBiz>(IAsyncEnumerable<TProto> src)");
             sb.AppendLine("            where TProto : struct, global::System.Enum where TBiz : struct, global::System.Enum");
@@ -1230,7 +1483,7 @@ namespace AutoGrpc.Generator
             sb.AppendLine("        {");
             sb.AppendLine("            try");
             sb.AppendLine("            {");
-            sb.AppendLine($"                var impl = _sp.GetService(typeof(global::{svc.CsFullName})) as global::{svc.CsFullName} ?? throw new InvalidOperationException($\"Service {svc.CsFullName} is not registered in DI. Did you call AddAutoGrpc()?\");");
+            // 业务实现由构造函数注入，省掉每请求的 IServiceProvider.GetService 解析。
 
             // ---- 1) 解包业务参数 ----
             var argExprs = new List<string>(); int ai = 0;
@@ -1242,11 +1495,17 @@ namespace AutoGrpc.Generator
                 {
                     var el = p.ElemType!;
                     var ek = Classify(el, svc.DateAsTs);
-                    var protoCs = CsProtoType(el, svc.Ns, svc.DateAsTs);
+                    var protoCs = CsProtoType(el, svc.RootNs, svc.DateAsTs);
                     var bizCs = "global::" + el.ToDisplayString();
                     string streamExpr;
                     if (ek == ValKind.Message)
-                        streamExpr = $"MapMessageStream<{protoCs}, {bizCs}>(ReadStream(requestStream, context.CancellationToken))";
+                    {
+                        var bizFull = "global::" + el.ToDisplayString();
+                        var mapArg = HasMapping(el)
+                            ? MapFactoryRef(el)
+                            : $"({protoCs} __p) => {{ var __b = new {bizFull}(); global::AutoGrpc.DtoMapper.PopulateDto(__p, __b); return __b; }}";
+                        streamExpr = $"MapMessageStream<{protoCs}, {bizCs}>(ReadStream(requestStream, context.CancellationToken), {mapArg})";
+                    }
                     else if (ek == ValKind.Enum)
                         streamExpr = $"MapEnumStream<{protoCs}, {bizCs}>(ReadStream(requestStream, context.CancellationToken))";
                     else
@@ -1265,7 +1524,7 @@ namespace AutoGrpc.Generator
                 }
             }
 
-            string callExpr = $"impl.{mm.CsName}({string.Join(", ", argExprs)})";
+            string callExpr = $"_impl.{mm.CsName}({string.Join(", ", argExprs)})";
 
             // ---- 2) 业务调用：强类型直接调用，不经过任何拦截层 ----
             // 横切逻辑（日志/鉴权/追踪）请用原生 gRPC 的 Interceptor 实现，
@@ -1299,7 +1558,7 @@ namespace AutoGrpc.Generator
                         sb.AppendLine($"                await foreach (var __item in {sVar}.WithCancellation(context.CancellationToken))");
                         sb.AppendLine("                {");
                         var elemWrap = NeedsWrapResp(mm, svc.DateAsTs);
-                        var elemCsType = elemWrap ? respCsType : CsProtoType(mm.ReturnElem!, svc.Ns, svc.DateAsTs);
+                        var elemCsType = elemWrap ? respCsType : CsProtoType(mm.ReturnElem!, svc.RootNs, svc.DateAsTs);
                         sb.AppendLine($"                    var __msg = new {elemCsType}();");
                         var streamPackTarget = elemWrap ? "__msg.Value" : "__msg";
                         WritePack(sb, streamPackTarget, "__item", mm.ReturnElem!, svc, ProtoFieldCsType(mm.ReturnElem!, svc), "                    ");
@@ -1363,8 +1622,9 @@ namespace AutoGrpc.Generator
             sb.AppendLine("    {");
             sb.AppendLine($"        private readonly {native} _inner;");
             sb.AppendLine($"        public {wrapper}({native} inner) => _inner = inner;");
-            sb.AppendLine("        // Grpc.Core.ClientBase.CallInvoker 是 protected，这里通过反射读取，便于挂拦截器等高级场景");
-            sb.AppendLine("        public global::Grpc.Core.CallInvoker? CallInvoker => global::AutoGrpc.GrpcClientInspector.GetCallInvoker(_inner);");
+            sb.AppendLine("        private global::Grpc.Core.CallInvoker? _callInvoker;");
+            sb.AppendLine("        // 反射读取结果只缓存一次，避免每次访问属性都走 GetValue");
+            sb.AppendLine("        public global::Grpc.Core.CallInvoker? CallInvoker => _callInvoker ??= global::AutoGrpc.GrpcClientInspector.GetCallInvoker(_inner);");
             sb.AppendLine();
             foreach (var mm in svc.Methods) WriteClientMethod(sb, mm, svc);
             sb.AppendLine();
@@ -1479,12 +1739,12 @@ namespace AutoGrpc.Generator
                 sb.AppendLine($"        public async {retType} {mm.CsName}({paramStr})");
                 sb.AppendLine("        {");
                 var el = streamParam!.ElemType!;
-                var protoElem = CsProtoType(el, svc.Ns, svc.DateAsTs);
+                var protoElem = CsProtoType(el, svc.RootNs, svc.DateAsTs);
                 sb.AppendLine($"            using var __call = _inner.{rpc}(cancellationToken: cancellationToken);");
                 sb.AppendLine($"            await foreach (var __item in {streamParam.Name}.WithCancellation(cancellationToken))");
                 sb.AppendLine("            {");
-                sb.AppendLine($"                var __msg = new {protoElem}();");
-                sb.AppendLine("                global::AutoGrpc.DtoMapper.PopulateMessage(__item, __msg);");
+                sb.AppendLine($"                var __msg = default({protoElem});");
+                WriteInlinePackValue(sb, "__msg", "__item", el, svc, "                ");
                 sb.AppendLine("                await __call.RequestStream.WriteAsync(__msg);");
                 sb.AppendLine("            }");
                 sb.AppendLine("            await __call.RequestStream.CompleteAsync();");
@@ -1497,20 +1757,21 @@ namespace AutoGrpc.Generator
             {
                 var elemBiz = mm.ReturnElem!.ToDisplayString();
                 var el = streamParam!.ElemType!;
-                var protoElem = CsProtoType(el, svc.Ns, svc.DateAsTs);
+                var protoElem = CsProtoType(el, svc.RootNs, svc.DateAsTs);
                 sb.AppendLine($"        public async IAsyncEnumerable<{elemBiz}> {mm.CsName}({paramStr})");
                 sb.AppendLine("        {");
                 sb.AppendLine($"            using var __call = _inner.{rpc}(cancellationToken: cancellationToken);");
-                sb.AppendLine("            var __write = System.Threading.Tasks.Task.Run(async () =>");
+                sb.AppendLine("            async Task WriteRequests()");
                 sb.AppendLine("            {");
                 sb.AppendLine($"                await foreach (var __item in {streamParam.Name}.WithCancellation(cancellationToken))");
                 sb.AppendLine("                {");
-                sb.AppendLine($"                    var __msg = new {protoElem}();");
-                sb.AppendLine("                    global::AutoGrpc.DtoMapper.PopulateMessage(__item, __msg);");
+                sb.AppendLine($"                    var __msg = default({protoElem});");
+                WriteInlinePackValue(sb, "__msg", "__item", el, svc, "                    ");
                 sb.AppendLine("                    await __call.RequestStream.WriteAsync(__msg);");
                 sb.AppendLine("                }");
                 sb.AppendLine("                await __call.RequestStream.CompleteAsync();");
-                sb.AppendLine("            });");
+                sb.AppendLine("            }");
+                sb.AppendLine("            var __write = WriteRequests();");
                 sb.AppendLine("            await foreach (var __item in ReadStream(__call.ResponseStream, cancellationToken))");
                 sb.AppendLine("            {");
                 WriteStreamElemMap(sb, mm.ReturnElem!, svc, "                ");
@@ -1527,7 +1788,7 @@ namespace AutoGrpc.Generator
             {
                 sb.AppendLine($"            var __req = new {svc.GenNs}.{mm.ReqMsgName}();");
                 foreach (var p in bizParams)
-                    WritePack(sb, "__req." + PascalFirst(p.Name), p.Name, p.Type, svc, CsProtoType(p.Type, svc.Ns, svc.DateAsTs), "            ");
+                    WritePack(sb, "__req." + PascalFirst(p.Name), p.Name, p.Type, svc, CsProtoType(p.Type, svc.RootNs, svc.DateAsTs), "            ");
                 return "__req";
             }
             if (bizParams.Count == 1)
@@ -1535,8 +1796,8 @@ namespace AutoGrpc.Generator
                 var p = bizParams[0];
                 if (Classify(p.Type, svc.DateAsTs) == ValKind.Message)
                 {
-                    sb.AppendLine($"            var __req = new {CsProtoType(p.Type, svc.Ns, svc.DateAsTs)}();");
-                    sb.AppendLine($"            global::AutoGrpc.DtoMapper.PopulateMessage({p.Name}, __req);");
+                    sb.AppendLine($"            var __req = default({CsProtoType(p.Type, svc.RootNs, svc.DateAsTs)});");
+                    WriteInlinePackValue(sb, "__req", p.Name, p.Type, svc, "            ");
                 }
                 else
                 {
@@ -1555,8 +1816,8 @@ namespace AutoGrpc.Generator
             }
             else
             {
-                sb.AppendLine($"            var __ret = new {mm.ReturnElem!.ToDisplayString()}();");
-                sb.AppendLine("            global::AutoGrpc.DtoMapper.PopulateDto(__resp, __ret);");
+                sb.AppendLine($"            var __ret = default({mm.ReturnElem!.ToDisplayString()});");
+                WriteInlineUnpackValue(sb, "__ret", "__resp", mm.ReturnElem!, svc, "            ");
                 sb.AppendLine("            return __ret;");
             }
         }
@@ -1565,8 +1826,8 @@ namespace AutoGrpc.Generator
         {
             if (Classify(elem, svc.DateAsTs) == ValKind.Message)
             {
-                sb.AppendLine($"{pad}var __biz = new {elem.ToDisplayString()}();");
-                sb.AppendLine($"{pad}global::AutoGrpc.DtoMapper.PopulateDto(__item, __biz);");
+                sb.AppendLine($"{pad}var __biz = default({elem.ToDisplayString()});");
+                WriteInlineUnpackValue(sb, "__biz", "__item", elem, svc, pad);
                 sb.AppendLine($"{pad}yield return __biz;");
             }
             else
@@ -1580,15 +1841,15 @@ namespace AutoGrpc.Generator
             var biz = m.Params.Where(p => p.Kind == ParamKind.Normal).ToList();
             if (NeedsWrapReq(m)) return svc.GenNs + "." + m.ReqMsgName;
             var stream = m.Params.FirstOrDefault(p => p.Kind == ParamKind.ClientStream);
-            if (stream != null) return CsProtoType(stream.ElemType!, svc.Ns, svc.DateAsTs);
+            if (stream != null) return CsProtoType(stream.ElemType!, svc.RootNs, svc.DateAsTs);
             if (biz.Count == 0) return "Google.Protobuf.WellKnownTypes.Empty";
-            return CsProtoType(biz[0].Type, svc.Ns, svc.DateAsTs);
+            return CsProtoType(biz[0].Type, svc.RootNs, svc.DateAsTs);
         }
         static string RespCsType(RpcMethod m, ServiceModel svc)
         {
             if (m.ReturnsVoid) return "Google.Protobuf.WellKnownTypes.Empty";
             if (NeedsWrapResp(m, svc.DateAsTs)) return svc.GenNs + "." + m.RespMsgName;
-            return CsProtoType(m.ReturnElem!, svc.Ns, svc.DateAsTs);
+            return CsProtoType(m.ReturnElem!, svc.RootNs, svc.DateAsTs);
         }
 
         static void WriteUnpack(StringBuilder sb, string varName, ITypeSymbol type, string expr, ServiceModel svc, string pad = "                ")
@@ -1619,7 +1880,8 @@ namespace AutoGrpc.Generator
                     break;
                 case ValKind.Message:
                     sb.AppendLine($"{pad}var {varName} = new {type.ToDisplayString()}();");
-                    sb.AppendLine($"{pad}global::AutoGrpc.DtoMapper.PopulateDto({expr}, {varName});");
+                    if (HasMapping(type)) sb.AppendLine($"{pad}{MapMethodRef(false, type)}({expr}, {varName});");
+                    else sb.AppendLine($"{pad}global::AutoGrpc.DtoMapper.PopulateDto({expr}, {varName});");
                     break;
                 case ValKind.Repeated:
                     var el = ((INamedTypeSymbol)type).TypeArguments[0];
@@ -1643,7 +1905,10 @@ namespace AutoGrpc.Generator
                     sb.AppendLine($"{pad}{dstVar} = {MapUnpackExpr(srcExpr, elType, svc)};");
                     break;
                 case ValKind.Message:
-                    sb.AppendLine($"{pad}{dstVar} = new {elType.ToDisplayString()}(); global::AutoGrpc.DtoMapper.PopulateDto({srcExpr}, {dstVar});");
+                    if (HasMapping(elType))
+                        sb.AppendLine($"{pad}{dstVar} = new {elType.ToDisplayString()}(); {MapMethodRef(false, elType)}({srcExpr}, {dstVar});");
+                    else
+                        sb.AppendLine($"{pad}{dstVar} = new {elType.ToDisplayString()}(); global::AutoGrpc.DtoMapper.PopulateDto({srcExpr}, {dstVar});");
                     break;
             }
             return sb.ToString();
@@ -1692,17 +1957,16 @@ namespace AutoGrpc.Generator
                     break;
                 case ValKind.Enum: sb.AppendLine($"{pad}{respVar} = ({protoCsType}){csVar};"); break;
                 case ValKind.Ts:
-                    sb.AppendLine($"{pad}{respVar} = {(type.ToDisplayString().Contains("DateTimeOffset")
-                        ? $"Google.Protobuf.WellKnownTypes.Timestamp.FromDateTimeOffset({csVar})"
-                        : $"Google.Protobuf.WellKnownTypes.Timestamp.FromDateTime({csVar}.ToUniversalTime())")};");
+                    sb.AppendLine($"{pad}{respVar} = {TimestampFromExpr(csVar, type.ToDisplayString().Contains("DateTimeOffset", StringComparison.Ordinal))};");
                     break;
                 case ValKind.Dur: sb.AppendLine($"{pad}{respVar} = Google.Protobuf.WellKnownTypes.Duration.FromTimeSpan({csVar});"); break;
                 case ValKind.Wkt:
-                    var nu = UnwrapNullable(type); var pt = CsProtoType(type, svc.Ns, svc.DateAsTs);
+                    var nu = UnwrapNullable(type); var pt = CsProtoType(type, svc.RootNs, svc.DateAsTs);
                     sb.AppendLine($"{pad}{respVar} = new {pt}(); if ({csVar}.HasValue) {respVar}.Value = {MapWktAssign(csVar + ".Value", nu!, svc)};");
                     break;
                 case ValKind.Message:
-                    sb.AppendLine($"{pad}global::AutoGrpc.DtoMapper.PopulateMessage({csVar}, {respVar});");
+                    if (HasMapping(type)) sb.AppendLine($"{pad}{MapMethodRef(true, type)}({csVar}, {respVar});");
+                    else sb.AppendLine($"{pad}global::AutoGrpc.DtoMapper.PopulateMessage({csVar}, {respVar});");
                     break;
                 default: sb.AppendLine($"{pad}{respVar} = ({protoCsType}){csVar};"); break;
             }

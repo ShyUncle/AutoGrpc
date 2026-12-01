@@ -91,4 +91,83 @@ public class GeneratedContractTests
         Assert.True(enumType!.IsEnum);
         Assert.Contains("Paid", System.Enum.GetNames(enumType));
     }
+
+    /// <summary>
+    /// 生成的字段级映射必须保持 DtoMapper 的语义：Unspecified 时间按 UTC 解释，
+    /// 可空值/集合/null 往返后不能丢，也不能靠运行时反射兜底。
+    /// </summary>
+    [Fact]
+    public void GeneratedFieldMapping_RoundTripsNullableAndUnspecifiedTimestamp()
+    {
+        var asm = typeof(IOrderService).Assembly;
+        var mapper = asm.GetType("AutoGrpc.Tests.Contracts.AutoGrpcGenerated.AutoGrpcMappings")!;
+        var protoType = asm.GetType("AutoGrpc.Tests.Contracts.AutoGrpcGenerated.Order")!;
+
+        var dto = new Order
+        {
+            Id = 7,
+            Name = "映射回归",
+            Amount = 1234.56m,
+            Key = Guid.Parse("6f9619ff-8b86-d011-b42d-00cf4fc964ff"),
+            OptionalAmount = null,
+            OptionalKey = null,
+            Status = OrderStatus.Paid,
+            CreatedAt = new DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Unspecified),
+            Count = 42,
+            Tags = new List<string> { "a", "b" },
+            Metadata = new Dictionary<string, string> { ["k"] = "v" },
+            Splits = new List<decimal> { 1.5m, 2.5m },
+        };
+
+        var flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var proto = Activator.CreateInstance(protoType)!;
+        mapper.GetMethod("ToProto_Order", flags)!.Invoke(null, new[] { dto, proto });
+
+        var back = new Order();
+        mapper.GetMethod("FromProto_Order", flags)!.Invoke(null, new[] { proto, back });
+
+        Assert.Equal(dto.Id, back.Id);
+        Assert.Equal(dto.Amount, back.Amount);
+        Assert.Equal(dto.Key, back.Key);
+        Assert.Null(back.OptionalAmount);
+        Assert.Null(back.OptionalKey);
+        Assert.Equal(dto.CreatedAt, back.CreatedAt);
+        Assert.Equal(dto.Count, back.Count);
+        Assert.Equal(dto.Tags, back.Tags);
+        Assert.Equal(dto.Metadata, back.Metadata);
+        Assert.Equal(dto.Splits, back.Splits);
+    }
+
+    /// <summary>
+    /// 本地时间（DateTime.Now 这类 Kind=Local）往返后时钟数字必须原样保留。
+    /// 旧实现打包时 ToUniversalTime 平移到 UTC，解包 ToDateTime 返回 UTC，
+    /// 业务层 ToString 会差一个时区偏移（东八区差 8 小时）。
+    /// </summary>
+    [Fact]
+    public void GeneratedFieldMapping_LocalDateTime_RoundTripsWallClock()
+    {
+        var asm = typeof(IOrderService).Assembly;
+        var mapper = asm.GetType("AutoGrpc.Tests.Contracts.AutoGrpcGenerated.AutoGrpcMappings")!;
+        var protoType = asm.GetType("AutoGrpc.Tests.Contracts.AutoGrpcGenerated.Order")!;
+
+        // 用明确的本地时间构造，避免依赖运行机器的当前时刻
+        var local = new DateTime(2026, 11, 30, 15, 51, 9, DateTimeKind.Local);
+        var dto = new Order { Id = 1, CreatedAt = local };
+
+        var flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var proto = Activator.CreateInstance(protoType)!;
+        mapper.GetMethod("ToProto_Order", flags)!.Invoke(null, new[] { dto, proto });
+
+        var back = new Order();
+        mapper.GetMethod("FromProto_Order", flags)!.Invoke(null, new[] { proto, back });
+
+        Assert.NotNull(back.CreatedAt);
+        // 时钟数字（年/月/日/时/分/秒）必须与传入的本地时间一致，不能被平移
+        Assert.Equal(local.Year, back.CreatedAt!.Value.Year);
+        Assert.Equal(local.Month, back.CreatedAt.Value.Month);
+        Assert.Equal(local.Day, back.CreatedAt.Value.Day);
+        Assert.Equal(local.Hour, back.CreatedAt.Value.Hour);
+        Assert.Equal(local.Minute, back.CreatedAt.Value.Minute);
+        Assert.Equal(local.Second, back.CreatedAt.Value.Second);
+    }
 }

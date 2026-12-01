@@ -5,12 +5,24 @@
     <Nullable>enable</Nullable>
     <RootNamespace>AutoGrpc</RootNamespace>
     <Description>AutoGrpc ASP.NET Core server-side integration - AddAutoGrpc(), MapAutoGrpcServices().</Description>
+    <PackageReadmeFile>PACKAGING.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/ShyUncle/AutoGrpc</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ShyUncle/AutoGrpc.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Copyright>Copyright (c) 2026 ShyUncle</Copyright>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
 
   <ItemGroup>
+    <None Include="..\..\PACKAGING.md" Pack="true" PackagePath="\" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
     <PackageReference Include="Grpc.AspNetCore.Server.Reflection" Version="2.85.0" />
+    <PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0" PrivateAssets="All" />
   </ItemGroup>
 
   <ItemGroup>

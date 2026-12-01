@@ -11,7 +11,7 @@
 | 项目 | 版本 |
 |---|---|
 | 生成与编译 | .NET SDK 10（本文实测 10.0.404 / MSBuild 18.9.15） |
-| 契约层公共库 | `AutoGrpc.Abstractions`、`AutoGrpc.Client` 为 netstandard2.0，可被 .NET Framework 4.6.1+ / .NET 6/8/9/10 引用 |
+| 公共库 | `AutoGrpc.Abstractions`、`AutoGrpc.AspNetCore`、`AutoGrpc.Client` 均为 net10.0，仅支持 .NET 10，不再兼容低版本 .NET |
 | NuGet | Grpc.Tools 2.85.0、Grpc.AspNetCore 2.85.0、Grpc.Net.ClientFactory 2.85.0、Google.Protobuf 3.36.2 |
 | IDE | 代码生成发生在 MSBuild 里，Visual Studio 与 `dotnet build` 行为一致，不依赖 IDE 版本 |
 
@@ -181,6 +181,7 @@ await foreach (var item in client.ListUsers()) { ... }
 | 标准 proto | `obj/Release/net10.0/AutoGrpc/Protos/autogrpc.proto` |
 | 服务端绑定 | `obj/Release/net10.0/AutoGrpc/{Service}GrpcImpl.g.cs` |
 | 强类型客户端 | `obj/Release/net10.0/AutoGrpc/{Service}Client.g.cs` |
+| DTO 字段级映射 | `obj/Release/net10.0/AutoGrpc/AutoGrpcMappings.g.cs`（每个 DTO 一对静态映射方法） |
 | proto 编译出的消息 | `obj/Release/net10.0/Autogrpc.cs`、`AutogrpcGrpc.cs`（Grpc.Tools 生成） |
 
 生成的 proto 片段（三个服务、含四种流式）：
@@ -228,9 +229,10 @@ service UserService {
 
 - **流式参数不能与普通参数混用**：`M(IAsyncEnumerable<T> items, string extra)` 会给出警告并跳过该方法（`CancellationToken`、`ServerCallContext` 不算普通参数）。
 - **`DateTime` 映射成 RFC3339 字符串**：仅在 `AutoGrpcDateTimeAsTimestamp=false` 时如此；默认映射为 `google.protobuf.Timestamp`（`DateTime?` 为 null 时不写入该字段）。
-- **映射层的反射只在首轮发生**：`DtoMapper` 用表达式树预编译属性读写器并按 `(DTO 类型, 消息类型)` 缓存，实例化也走缓存工厂（不再 `Activator.CreateInstance`）；热路径只剩委托调用与类型转换。
+- **`DateTime` 按"墙上时间原样"传递**：打包时用 `SpecifyKind(Utc)` 保留时钟数字，不做 `ToUniversalTime` 平移；解包 `ToDateTime()` 原样读出。因此 `DateTime.Now`（本地 15:51）在服务端拿到的仍是 15:51，不会因为时区差出现 8 小时偏移。`Unspecified` 与 `Utc` 时间行为与旧版一致（本就不平移）。若业务需要真正意义上的"绝对时刻"跨时区换算，请用 `DateTimeOffset`（仍走标准 `FromDateTimeOffset`，按 offset 折算到 UTC 存储）。
+- **DTO 映射不再走反射热路径**：生成器为每个 DTO 产出字段到字段的静态映射（`AutoGrpcMappings.g.cs`），标量、枚举、可空包装、集合、嵌套消息全部直接赋值；`DtoMapper` 保留为动态场景/旧生成物的兜底，其内部访问器缓存也改为无锁的 `ConcurrentDictionary`。
 - **DTO 必须有无参构造函数**：映射层通过缓存的构造委托实例化 DTO；缺失时抛出明确异常（`... 没有公共无参构造函数，无法作为 DTO 使用`），而不是返回 null。
-- **首次构建较慢**：源码仓库形态下生成器以独立进程 `dotnet build -c Release` 编译自身（增量后跳过）；引用 NuGet 包时生成器已随包携带，无此开销。
+- **首次构建较慢**：源码仓库形态下生成器以独立进程 `dotnet build -c Release` 编译自身（增量后跳过）；引用 NuGet 包时生成器已随包携带，无此开销。源码形态下契约项目会显式依赖生成器项目，避免并行构建时多个项目同时编译生成器造成文件占用。
 - **改契约后引用方未更新时，执行一次「重新生成」(Rebuild)**：偶发增量复制滞后，Rebuild 可确保各项目输出一致。
 
 ## 生成器的语义分析输入
@@ -281,3 +283,4 @@ dotnet test AutoGrpc.sln -c Release
 | `DateTimeResolvedViaImplicitUsings_MapsToTimestamp` | 硬编码 global usings 导致 `DateTime?` 静默退化成 string |
 | `EnumReferencedOnlyByDtoProperty_IsStillEmitted` 的同类问题 | 用 `ref/` 引用程序集求值常量，枚举成员全部丢失 |
 | `NullableFields_NullRoundTrip_StaysNull` | 可空字段空值往返丢失 |
+| `GeneratedFieldMapping_RoundTripsNullableAndUnspecifiedTimestamp` | 生成的静态字段映射丢值、错解 `Unspecified` 时间或漏掉嵌套消息 |

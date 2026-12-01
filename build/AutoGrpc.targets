@@ -22,11 +22,13 @@
 
     <!--
       生成器定位（两种分发形态都要支持）：
-      1) NuGet 包：生成器随包放在 tools/generator/ 下，此时不要再尝试「编译生成器源码」；
+      1) NuGet 包：tools/generator/AutoGrpc.Generator.dll，经 `dotnet exec` 运行；
+         纯 DLL 跨平台通用（Windows / Linux / macOS，x86 / x64 / ARM64），不依赖 apphost/exe；
       2) 源码仓库：从 src/AutoGrpc.Generator 现场构建（Inputs/Outputs 已保证增量）。
-      AutoGrpcUseBundledGenerator=true 时跳过源码构建，直接用包内 DLL。
+      AutoGrpcGeneratorDll 可手工指定，覆盖自动探测。
     -->
-    <AutoGrpcBundledGeneratorDll Condition="'$(AutoGrpcBundledGeneratorDll)' == ''">$(MSBuildThisFileDirectory)../tools/generator/AutoGrpc.Generator.dll</AutoGrpcBundledGeneratorDll>
+    <_AutoGrpcBundledGeneratorRoot>$(MSBuildThisFileDirectory)../tools/generator/</_AutoGrpcBundledGeneratorRoot>
+    <AutoGrpcBundledGeneratorDll Condition="'$(AutoGrpcBundledGeneratorDll)' == ''">$(_AutoGrpcBundledGeneratorRoot)AutoGrpc.Generator.dll</AutoGrpcBundledGeneratorDll>
     <AutoGrpcUseBundledGenerator Condition="'$(AutoGrpcUseBundledGenerator)' == '' and Exists('$(AutoGrpcBundledGeneratorDll)')">true</AutoGrpcUseBundledGenerator>
     <AutoGrpcUseBundledGenerator Condition="'$(AutoGrpcUseBundledGenerator)' == ''">false</AutoGrpcUseBundledGenerator>
 
@@ -34,10 +36,20 @@
     <AutoGrpcGeneratorDll Condition="'$(AutoGrpcGeneratorDll)' == '' and '$(AutoGrpcUseBundledGenerator)' == 'true'">$(AutoGrpcBundledGeneratorDll)</AutoGrpcGeneratorDll>
     <AutoGrpcGeneratorDll Condition="'$(AutoGrpcGeneratorDll)' == ''">$(MSBuildThisFileDirectory)../src/AutoGrpc.Generator/bin/Release/net10.0/AutoGrpc.Generator.dll</AutoGrpcGeneratorDll>
 
+    <!-- 增量输入：跟踪实际使用的生成器 DLL -->
+    <_AutoGrpcGeneratorInput>$(AutoGrpcGeneratorDll)</_AutoGrpcGeneratorInput>
+
     <AutoGrpcGrpcServices Condition="'$(AutoGrpcGrpcServices)' == '' and '$(AutoGrpcMode)' == 'Server'">Server</AutoGrpcGrpcServices>
     <AutoGrpcGrpcServices Condition="'$(AutoGrpcGrpcServices)' == '' and '$(AutoGrpcMode)' == 'Client'">Client</AutoGrpcGrpcServices>
     <AutoGrpcGrpcServices Condition="'$(AutoGrpcGrpcServices)' == ''">Both</AutoGrpcGrpcServices>
   </PropertyGroup>
+
+  <!-- 源码仓库形态下让契约项目显式依赖生成器项目：解决方案/并行构建时
+       生成器先于契约项目编译完成，下面的 BuildAutoGrpcGenerator 目标会因
+       输入早于输出而直接跳过，避免多个项目同时 Exec 同一 dll 造成文件占用。 -->
+  <ItemGroup Condition="'$(AutoGrpcMode)' != 'None' and '$(AutoGrpcUseBundledGenerator)' != 'true' and Exists('$(AutoGrpcGeneratorProject)')">
+    <ProjectReference Include="$(AutoGrpcGeneratorProject)" ReferenceOutputAssembly="false" PrivateAssets="All" />
+  </ItemGroup>
 
   <!-- 生成器源码清单，用于增量：生成器不变则不重 build -->
   <ItemGroup>
@@ -74,7 +86,7 @@
   <!-- 包形态下的存在性校验：生成器缺失时给出可行动的报错，而不是让 Exec 抛底层异常 -->
   <Target Name="EnsureAutoGrpcGenerator" DependsOnTargets="BuildAutoGrpcGenerator" Condition="'$(AutoGrpcMode)' != 'None'">
     <Error Condition="!Exists('$(AutoGrpcGeneratorDll)')"
-           Text="AutoGrpc: 未找到代码生成器 '$(AutoGrpcGeneratorDll)'。请引用 AutoGrpc NuGet 包，或确认源码仓库中 src/AutoGrpc.Generator 存在。" />
+           Text="AutoGrpc: 未找到代码生成器 '$(AutoGrpcGeneratorDll)'。请引用 AutoGrpc NuGet 包，或确认源码仓库中 src/AutoGrpc.Generator 存在；也可设置 AutoGrpcGeneratorDll 指定路径。" />
   </Target>
 
   <!--
@@ -136,7 +148,7 @@
   <Target Name="RunAutoGrpcGenerator"
           DependsOnTargets="WriteAutoGrpcAnalysisInputs"
           BeforeTargets="IncludeAutoGrpcProtos"
-          Inputs="@(AutoGrpcBusinessSource);$(AutoGrpcGeneratorDll)"
+          Inputs="@(AutoGrpcBusinessSource);$(_AutoGrpcGeneratorInput);$(AutoGrpcGeneratedDir)refs.txt;$(AutoGrpcGeneratedDir)usings.txt"
           Outputs="$(AutoGrpcGeneratedDir)Protos/autogrpc.proto"
           Condition="'$(AutoGrpcMode)' != 'None'">
     <PropertyGroup>
@@ -148,7 +160,11 @@
 
     <MakeDir Directories="$(AutoGrpcGeneratedDir)" />
     <Message Text="AutoGrpc: 生成契约（模式=$(AutoGrpcMode)，输出=$(AutoGrpcGeneratedDir)）..." Importance="high" />
-    <Exec Command="dotnet exec &quot;$(AutoGrpcGeneratorDll)&quot; &quot;$(MSBuildProjectDirectory)&quot; &quot;$(AutoGrpcGeneratedDir)&quot; &quot;$(AutoGrpcNamespace)&quot; $(AutoGrpcMode) $(AutoGrpcDateTimeAsTimestamp) &quot;$(AutoGrpcGeneratedDir)refs.txt&quot; &quot;$(AutoGrpcGeneratedDir)usings.txt&quot;"
+    <PropertyGroup>
+      <_AutoGrpcGeneratorArgs>&quot;$(MSBuildProjectDirectory)&quot; &quot;$(AutoGrpcGeneratedDir)&quot; &quot;$(AutoGrpcNamespace)&quot; $(AutoGrpcMode) $(AutoGrpcDateTimeAsTimestamp) &quot;$(AutoGrpcGeneratedDir)refs.txt&quot; &quot;$(AutoGrpcGeneratedDir)usings.txt&quot;</_AutoGrpcGeneratorArgs>
+    </PropertyGroup>
+    <Message Text="AutoGrpc: 使用生成器 $(AutoGrpcGeneratorDll)（dotnet exec）" Importance="high" />
+    <Exec Command="dotnet exec &quot;$(AutoGrpcGeneratorDll)&quot; $(_AutoGrpcGeneratorArgs)"
           StandardOutputImportance="high" StandardErrorImportance="high" />
   </Target>
 

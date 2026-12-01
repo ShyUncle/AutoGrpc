@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>netstandard2.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <RootNamespace>AutoGrpc</RootNamespace>
@@ -8,18 +8,29 @@
 
     <!-- ==================== NuGet 打包 ====================
          本包同时承担「运行时库 + 构建管线」两个角色：
-           lib/netstandard2.0/     → AutoGrpc.Abstractions（特性、DtoMapper、过滤器管线）
+           lib/net10.0/            → AutoGrpc.Abstractions（特性、DtoMapper、过滤器管线）
            build/AutoGrpc.targets  → 消费方自动导入的 MSBuild 管线
            tools/generator/*       → 预编译的代码生成器（消费方无需源码、无需额外编译）
          打包时把生成器 Release 产物收进 tools/generator，targets 会优先从包内定位它。
+         生成器仅以 DLL 形态分发，由 `dotnet exec` 运行（跨平台、体积最小）。
     -->
     <PackageId>AutoGrpc</PackageId>
-    <Version>2.0.0</Version>
+    <Version>1.0.0</Version>
     <Authors>AutoGrpc</Authors>
     <PackageTags>grpc;protobuf;codegen;automation;rpc</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <!-- netstandard2.0 下 NuGet 走「按 TFM 定制内容」分支，必须显式登记自定义打包目标，
-         否则 TfmSpecificPackageFile 里的文件不会被收进包。 -->
+    <!-- 项目/仓库地址与开源许可 -->
+    <PackageProjectUrl>https://github.com/ShyUncle/AutoGrpc</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ShyUncle/AutoGrpc.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Copyright>Copyright (c) 2026 ShyUncle</Copyright>
+    <!-- SourceLink：PDB 关联 GitHub 源码，并生成独立符号包 -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <!-- 必须显式登记自定义打包目标，否则 TfmSpecificPackageFile 里的文件不会被收进包。 -->
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackAutoGrpcGenerator</TargetsForTfmSpecificContentInPackage>
     <NoWarn>$(NoWarn);NU5100;NU5128</NoWarn>
   </PropertyGroup>
@@ -28,33 +39,49 @@
     <!-- DtoMapper 需要在运行时读写 protobuf 消息，因此抽象层直接依赖 Google.Protobuf -->
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
     <PackageReference Include="Grpc.Core.Api" Version="2.85.0" />
-    <PackageReference Include="System.Threading.Tasks.Extensions" Version="4.5.4" />
-    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="All" />
+    <!-- Grpc.Tools 必须作为「含 Build 资产」的传递依赖交给消费方：
+         AutoGrpc.targets 把生成的 .proto 加入 @(Protobuf)，只有消费方也导入
+         Grpc.Tools 的 build targets 才会真正运行 protoc。
+         - PrivateAssets=All：包完全不传递 → proto 静默不编译 → CS0234；
+         - 默认 PrivateAssets（contentfiles;analyzers;build）：nuspec 会写成
+           exclude="Build,Analyzers"，build targets 同样传不下去；
+         - PrivateAssets=none：等价于官方 Grpc.AspNetCore 的 include="All"。 -->
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="none" />
+    <PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0" PrivateAssets="All" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- 消费方自动导入构建管线；PackagePath 决定它落在包的 build/ 下 -->
     <None Include="..\..\build\AutoGrpc.targets" Pack="true" PackagePath="build\AutoGrpc.targets" />
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\PACKAGING.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
   <!--
-    把生成器的 Release 产物打进 tools/generator。
-    先确保生成器已构建，再把整份输出（含 deps.json / runtimeconfig.json，
-    缺了它们 `dotnet exec` 起不来）按目录结构收进包。
+    把生成器收进 tools/generator：
+      - 以 DLL 形态分发（AutoGrpc.Generator.dll + deps.json + runtimeconfig.json + Roslyn 等依赖）；
+      - targets 用 `dotnet exec` 运行，Windows / Linux / macOS / x86 / x64 / ARM64 通用；
+      - SatelliteResourceLanguages=en 排除 13 种语言的 Roslyn 本地化卫星资源，减少约 6.5 MB，
+        仅影响诊断消息语言，不影响生成功能。
   -->
   <Target Name="PackAutoGrpcGenerator">
     <MSBuild Projects="..\AutoGrpc.Generator\AutoGrpc.Generator.csproj"
-             Targets="Build"
+             Targets="Restore"
              Properties="Configuration=Release" />
 
+    <MSBuild Projects="..\AutoGrpc.Generator\AutoGrpc.Generator.csproj"
+             Targets="Build"
+             Properties="Configuration=Release;SatelliteResourceLanguages=en" />
+
     <ItemGroup>
-      <_AutoGrpcGeneratorFiles Include="..\AutoGrpc.Generator\bin\Release\net10.0\**\*.*" />
+      <!-- 排除 apphost exe 与过往 publish 残留；卫星资源已由 SatelliteResourceLanguages=en 抑制 -->
+      <_AutoGrpcGeneratorFiles Include="..\AutoGrpc.Generator\bin\Release\net10.0\**\*.*"
+                               Exclude="..\AutoGrpc.Generator\bin\Release\net10.0\AutoGrpc.Generator.exe;..\AutoGrpc.Generator\bin\Release\net10.0\win-x64\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\win-x86\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\ru\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\ja\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\fr\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\pl\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\ko\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\de\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\it\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\es\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\pt-BR\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\tr\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\cs\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\zh-Hans\**\*.*;..\AutoGrpc.Generator\bin\Release\net10.0\zh-Hant\**\*.*" />
       <TfmSpecificPackageFile Include="@(_AutoGrpcGeneratorFiles)">
         <PackagePath>tools\generator\%(RecursiveDir)%(Filename)%(Extension)</PackagePath>
       </TfmSpecificPackageFile>
     </ItemGroup>
 
-    <Message Text="AutoGrpc: 已收集 @(_AutoGrpcGeneratorFiles->Count()) 个生成器文件用于打包" Importance="high" />
+    <Message Text="AutoGrpc: 已收集 @(_AutoGrpcGeneratorFiles->Count()) 个生成器 DLL/配置文件（无卫星资源、无单文件 exe）" Importance="high" />
   </Target>
 </Project>

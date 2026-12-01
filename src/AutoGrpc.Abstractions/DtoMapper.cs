@@ -36,8 +36,7 @@ namespace AutoGrpc
     public static class DtoMapper
     {
         // ---- 缓存：每个 (dtoType, msgType) 对的读写委托集合 ----
-        private static readonly Dictionary<(SystemType Dto, SystemType Msg), List<FieldAccessor>> _accessors = new();
-        private static readonly object _lock = new();
+        private static readonly global::System.Collections.Concurrent.ConcurrentDictionary<(SystemType Dto, SystemType Msg), List<FieldAccessor>> _accessors = new();
 
         // ---- 缓存：类型 → 无参构造工厂 ----
         // 原先用 Activator.CreateInstance 每次反射构造对象（AOT 不友好且有反射开销），
@@ -214,40 +213,35 @@ namespace AutoGrpc
         // =====================================================================
 
         private static List<FieldAccessor> GetAccessors(SystemType dtoType, SystemType msgType)
+            => _accessors.GetOrAdd((dtoType, msgType), key => BuildAccessors(key.Dto, key.Msg));
+
+        private static List<FieldAccessor> BuildAccessors(SystemType dtoType, SystemType msgType)
         {
-            lock (_lock)
+            var list = new List<FieldAccessor>();
+            var dtoProps = dtoType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => p.CanRead && p.CanWrite)
+                .ToList();
+            // proto 侧的 map / repeated 字段是只读集合属性（MapField<,> / RepeatedField<> 没有 setter），
+            // 不能直接赋值，必须允许它们进入配对表，之后原地合并。
+            var msgProps = msgType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => p.CanRead && (p.CanWrite || IsCollectionProperty(p.PropertyType)))
+                .ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var dp in dtoProps)
             {
-                var key = (dtoType, msgType);
-                if (_accessors.TryGetValue(key, out var cached)) return cached;
-
-                var list = new List<FieldAccessor>();
-                var dtoProps = dtoType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                    .Where(p => p.CanRead && p.CanWrite)
-                    .ToList();
-                // proto 侧的 map / repeated 字段是只读集合属性（MapField<,> / RepeatedField<> 没有 setter），
-                // 不能直接赋值，必须允许它们进入配对表，之后原地合并。
-                var msgProps = msgType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                    .Where(p => p.CanRead && (p.CanWrite || IsCollectionProperty(p.PropertyType)))
-                    .ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
-
-                foreach (var dp in dtoProps)
+                if (!msgProps.TryGetValue(dp.Name, out var mp)) continue;
+                list.Add(new FieldAccessor
                 {
-                    if (!msgProps.TryGetValue(dp.Name, out var mp)) continue;
-                    list.Add(new FieldAccessor
-                    {
-                        DtoName = dp.Name,
-                        DtoFieldType = dp.PropertyType,
-                        MsgFieldType = mp.PropertyType,
-                        GetDto = BuildGetter(dp),
-                        SetDto = BuildSetter(dp),
-                        GetMsg = BuildGetter(mp),
-                        SetMsg = mp.CanWrite ? BuildSetter(mp) : null,
-                    });
-                }
-
-                _accessors[key] = list;
-                return list;
+                    DtoName = dp.Name,
+                    DtoFieldType = dp.PropertyType,
+                    MsgFieldType = mp.PropertyType,
+                    GetDto = BuildGetter(dp),
+                    SetDto = BuildSetter(dp),
+                    GetMsg = BuildGetter(mp),
+                    SetMsg = mp.CanWrite ? BuildSetter(mp) : null,
+                });
             }
+            return list;
         }
 
         private static Func<object, object?> BuildGetter(PropertyInfo prop)
@@ -315,7 +309,8 @@ namespace AutoGrpc
             // 时间与时间跨度
             if (protoType == typeof(Timestamp))
             {
-                if (value is SystemDateTime dt) return Timestamp.FromDateTime(dt.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(dt, DateTimeKind.Utc) : dt.ToUniversalTime());
+                // 墙上时间原样传递：不做 ToUniversalTime 平移，DateTime.Now 往返后时钟数字一致。
+                if (value is SystemDateTime dt) return Timestamp.FromDateTime(DateTime.SpecifyKind(dt, DateTimeKind.Utc));
                 if (value is SystemDateTimeOffset dto) return Timestamp.FromDateTimeOffset(dto);
             }
             if (protoType == typeof(Duration))

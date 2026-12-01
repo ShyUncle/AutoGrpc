@@ -42,7 +42,11 @@ namespace AutoGrpc
             if (services == null) throw new ArgumentNullException(nameof(services));
             if (configure == null) throw new ArgumentNullException(nameof(configure));
 
-            var clientType = typeof(TClient);
+            var requestedType = typeof(TClient);
+            // 允许直接传生成器生成的 IXxxClient 接口：依赖注入场景下业务代码依赖接口，
+            // 传接口是自然写法。这里按 AutoGrpcClientAttribute.InterfaceType 找到实现类，
+            // 后续仍按实现类注册，并把接口映射回同一实例。
+            var clientType = ResolveClientRegistrationType(requestedType);
             // 先生成器写在类上的元数据（显式声明接口与原生客户端类型）；
             // 只有老版本生成物（无该特性）才回落到构造函数推断。
             var descriptor = ResolveDescriptor(clientType);
@@ -71,6 +75,13 @@ namespace AutoGrpc
             {
                 services.TryAddScoped(descriptor.InterfaceType, sp => sp.GetRequiredService(clientType));
             }
+            // 若调用方传的是接口，而生成器声明的接口与它不同（例如手写的父接口），
+            // 也把调用方传的接口指向同一实例，保证按接口解析一定拿得到。
+            if (requestedType.IsInterface && requestedType != clientType
+                && requestedType != descriptor.InterfaceType)
+            {
+                services.TryAddScoped(requestedType, sp => sp.GetRequiredService(clientType));
+            }
             return services;
         }
 
@@ -85,6 +96,54 @@ namespace AutoGrpc
 
             public Type? InterfaceType { get; }
             public Type NativeClientType { get; }
+        }
+
+        /// <summary>
+        /// 把调用方传入的类型解析为「真正要注册的强类型客户端实现类」。
+        /// <para>
+        /// 传实现类时原样返回。传生成器生成的 <c>IXxxClient</c> 接口时也支持：
+        /// 扫描接口所在程序集，找带 <see cref="AutoGrpcClientAttribute"/> 且
+        /// <c>InterfaceType</c> 正好等于该接口的实现类。这样业务代码依赖接口、
+        /// 注册时传接口都能工作，不必先知道具体实现类叫什么。
+        /// </para>
+        /// </summary>
+        private static Type ResolveClientRegistrationType(Type requestedType)
+        {
+            if (!requestedType.IsInterface) return requestedType;
+
+            var matches = new List<Type>();
+            // 优先扫接口所在程序集（生成接口与实现类必然在同一契约程序集），
+            // 再补扫已加载程序集以覆盖手写接口继承 IXxxClient 的场景。
+            var assemblies = new List<Assembly> { requestedType.Assembly };
+            assemblies.AddRange(AppDomain.CurrentDomain.GetAssemblies());
+            foreach (var asm in assemblies.Distinct())
+            {
+                foreach (var type in SafeGetTypes(asm))
+                {
+                    if (!type.IsClass || type.IsAbstract) continue;
+                    var attr = type.GetCustomAttributes(typeof(AutoGrpcClientAttribute), inherit: false)
+                        .OfType<AutoGrpcClientAttribute>().FirstOrDefault();
+                    if (attr == null) continue;
+                    if (attr.InterfaceType == requestedType
+                        || (requestedType.IsAssignableFrom(attr.InterfaceType)))
+                    {
+                        if (!matches.Contains(type)) matches.Add(type);
+                    }
+                }
+            }
+
+            if (matches.Count == 1) return matches[0];
+            if (matches.Count > 1)
+            {
+                throw new InvalidOperationException(
+                    $"接口 {requestedType.FullName} 找到多个 AutoGrpc 强类型客户端实现：" +
+                    string.Join("、", matches.Select(t => t.FullName)) +
+                    "。请改用 AddAutoGrpcClient<具体实现类型>() 明确指定。");
+            }
+            throw new InvalidOperationException(
+                $"接口 {requestedType.FullName} 找不到对应的 AutoGrpc 强类型客户端实现。" +
+                "请确认契约项目已成功构建（生成类与接口同在契约程序集），" +
+                "或直接传生成器生成的强类型客户端类（如 LogServiceClient，带 AutoGrpcClientAttribute）。");
         }
 
         /// <summary>
@@ -154,22 +213,47 @@ namespace AutoGrpc
 
         private static Type InferNativeClientType(Type clientType)
         {
+            // 常见误用：把 protoc 生成的原生客户端（Xxx.UserServiceClient）传进来。
+            // 它本身不是强类型包装类，给出可操作的提示，而不是含糊的"参数类型不对"。
+            if (IsProtoNativeClient(clientType))
+            {
+                throw new InvalidOperationException(
+                    $"类型 {clientType.FullName} 是 protoc 生成的原生 gRPC 客户端，不能传给 AddAutoGrpcClient<T>。" +
+                    "请传 AutoGrpc 生成的强类型包装客户端（通常在 <契约命名空间>.Services 下，" +
+                    "实现了 IGrpcClient / IXxxClient 且带 AutoGrpcClientAttribute）；" +
+                    "若要直接使用原生客户端，请改用 Grpc.Net.ClientFactory 的 AddGrpcClient<T>。");
+            }
+
             var constructor = clientType.GetConstructors()
                 .FirstOrDefault(c => c.GetParameters().Length == 1);
             if (constructor == null)
             {
                 throw new InvalidOperationException(
-                    $"类型 {clientType.FullName} 找不到接收原生 gRPC 客户端的单参数构造函数");
+                    $"类型 {clientType.FullName} 找不到接收原生 gRPC 客户端的单参数构造函数。" +
+                    "请确认传的是 AutoGrpc 生成的强类型客户端，而不是业务接口或 DTO。");
             }
 
             var nativeClientType = constructor.GetParameters()[0].ParameterType;
             if (!IsNativeClient(nativeClientType))
             {
                 throw new InvalidOperationException(
-                    $"类型 {clientType.FullName} 构造函数的参数 {nativeClientType.FullName} 不是原生 gRPC 客户端类型");
+                    $"类型 {clientType.FullName} 构造函数的参数 {nativeClientType.FullName} 不是原生 gRPC 客户端类型。" +
+                    "请确认传的是 AutoGrpc 生成的强类型客户端（带 AutoGrpcClientAttribute），" +
+                    "而不是 protoc 原生客户端或普通业务类型。");
             }
 
             return nativeClientType;
+        }
+
+        /// <summary>识别 protoc 生成的原生客户端：继承 Grpc.Core.ClientBase&lt;T&gt;。</summary>
+        private static bool IsProtoNativeClient(Type type)
+        {
+            if (!type.IsClass || type.IsAbstract) return false;
+            for (var t = type.BaseType; t != null; t = t.BaseType)
+            {
+                if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Grpc.Core.ClientBase<>)) return true;
+            }
+            return false;
         }
 
         private static bool IsNativeClient(Type type)
